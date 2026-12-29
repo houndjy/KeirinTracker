@@ -17,7 +17,7 @@ def main() -> int:
     parser.add_argument("--output-dir", required=True, help="Directory for rendered output videos")
     parser.add_argument("--total-batches", type=int, default=8, help="Total number of shards (default: 8)")
     parser.add_argument("--resume-manifest", default="batch_manifest.jsonl", help="Resume manifest JSONL path")
-    parser.add_argument("--preset", default="A", choices=["A", "B", "G"])
+    parser.add_argument("--preset", default="A", choices=["A", "B"])
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     args = parser.parse_args()
 

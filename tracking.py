@@ -8,8 +8,22 @@ import threading
 import time
 import traceback
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 import torch
 from ultralytics import YOLO
+try:
+    from ultralytics.cfg import DEFAULT_CFG_DICT as _ULTRA_CFG
+except Exception:
+    _ULTRA_CFG = {}
+
+
+def fp16_predict_kwargs(use_half: bool) -> dict:
+    """Return version-safe FP16 kwargs for ultralytics 8.3 (half=True) and 8.4+ (quantize='fp16')."""
+    if not use_half:
+        return {}
+    if "quantize" in _ULTRA_CFG and "half" not in _ULTRA_CFG:
+        return {"quantize": "fp16"}
+    return {"half": True}
 
 from PyQt6.QtCore import QThread, pyqtSignal
 from race_data import is_solo_training_ground, PLAYER_CLASS_IDS
@@ -201,12 +215,10 @@ class KeirinTrackerCore:
     """
     Pure-Python Keirin lightweight tracker (shared by live GUI & headless batch CLI):
     - Uses YOLO predict() directly (no BoT-SORT overhead / threshold conflict)
-    - Spatial continuity matching per unique Keirin uniform class (1_white..7_pink)
+    - Physical-object clustering + 1:1 optimal Hungarian matching
+    - Dedicated 3_red <-> 7_pink disambiguation (relative jersey B/R chromaticity + online calibration + hysteresis)
     - Automatic camera scene-cut detection -> instant filter/velocity reset
-    - Manual operator ID swap map (e.g., 3_red <-> 7_pink)
-    - Confusion-pair detection (3<->7, 1<->5) for Preview-only 1-click operator recovery
-    - Axis-separated OneEuroFilter (responsive X, heavily damped Y)
-    - Rank-free spurt acceleration detection
+    - Manual operator ID swap map & axis-separated OneEuroFilter (responsive X, heavily damped Y)
     """
 
     MAX_EXTRAPOLATE_FRAMES = 5
@@ -223,18 +235,39 @@ class KeirinTrackerCore:
         self.history_bboxes = {}
         self.velocities = {}
         self.missing_frames = {}
-        self._ema_speed = {}
         self._prev_thumb = None
         self.swap_map = {}  # {detected_class_id: mapped_class_id}
         self._cut_cooldown = 0
 
-    def reset(self, clear_swaps: bool = False):
+        # Online self-calibrated chromaticity references for 3_red (deep crimson) vs 7_pink (pastel pink)
+        self._default_ref_pinkness = {"3_red": 0.26, "7_pink": 0.62}
+        self._ref_pinkness = dict(self._default_ref_pinkness)
+        self._calib37_samples = 0
+        self._cut_recalib_boost = 0
+        self._pair37_invert_streak = 0
+
+    def reset(
+        self,
+        clear_swaps: bool = False,
+        reset_calibration: bool = False,
+        decay_calibration: bool = False,
+    ):
         self.filters.clear()
         self.history_bboxes.clear()
         self.velocities.clear()
         self.missing_frames.clear()
-        self._ema_speed.clear()
         self._prev_thumb = None
+        self._pair37_invert_streak = 0
+        if reset_calibration:
+            self._ref_pinkness = dict(self._default_ref_pinkness)
+            self._calib37_samples = 0
+            self._cut_recalib_boost = 0
+        elif decay_calibration:
+            # Soft-pull 50% toward neutral priors after a camera cut / seek and allow faster re-convergence
+            for cid, default_val in self._default_ref_pinkness.items():
+                self._ref_pinkness[cid] = 0.5 * self._ref_pinkness[cid] + 0.5 * default_val
+            self._calib37_samples = min(self._calib37_samples, 1)
+            self._cut_recalib_boost = 3
         if clear_swaps:
             self.swap_map.clear()
 
@@ -297,39 +330,121 @@ class KeirinTrackerCore:
             return True
         return False
 
-    def _calculate_spurt(self, filtered_bboxes: dict) -> dict:
-        if not filtered_bboxes:
-            return {}
-        scales = [max(40.0, float(b[2] - b[0])) for b in filtered_bboxes.values()]
-        bike_len_px = max(40.0, sum(scales) / len(scales))
+    @staticmethod
+    def _compute_pinkness(frame_bgr: np.ndarray, xyxy: np.ndarray) -> float | None:
+        """
+        Compute lighting-resilient 'pinkness' score in [0, 1] from upper-body jersey/helmet pixels.
+        Deep red (#3) has low B/R (~0.12-0.32) and high saturation; pastel pink (#7) has high B/R (~0.55-0.85),
+        lower saturation, and higher luminance. Returns None if too few red/pink jersey pixels are visible.
+        """
+        h_img, w_img = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 16.0 or bh < 18.0:
+            return None
 
-        speeds = {}
-        for p_id in filtered_bboxes.keys():
-            vel = self.velocities.get(p_id)
-            if vel is not None:
-                vx = float((vel[0] + vel[2]) * 0.5)
-                vy = float((vel[1] + vel[3]) * 0.5)
-                raw_spd = math.hypot(vx, vy)
+        # Focus on torso & helmet core (avoids wheels, shorts, and grey track)
+        cx1 = max(0, int(round(x1 + bw * 0.20)))
+        cx2 = min(w_img, int(round(x1 + bw * 0.80)))
+        cy1 = max(0, int(round(y1 + bh * 0.12)))
+        cy2 = min(h_img, int(round(y1 + bh * 0.64)))
+        if cx2 - cx1 < 6 or cy2 - cy1 < 6:
+            return None
+
+        roi_bgr = frame_bgr[cy1:cy2, cx1:cx2]
+        roi_hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+        h_ch = roi_hsv[:, :, 0]
+        s_ch = roi_hsv[:, :, 1]
+        v_ch = roi_hsv[:, :, 2]
+
+        # Select strictly warm red/magenta/pink jersey pixels (ignores black bike, white logos, grey concrete)
+        mask = ((h_ch <= 18) | (h_ch >= 138)) & (s_ch >= 35) & (v_ch >= 45)
+        if int(np.count_nonzero(mask)) < 12:
+            return None
+
+        b_vals = roi_bgr[:, :, 0][mask].astype(np.float32)
+        r_vals = np.maximum(roi_bgr[:, :, 2][mask].astype(np.float32), 1.0)
+        s_vals = s_ch[mask].astype(np.float32)
+        v_vals = v_ch[mask].astype(np.float32)
+
+        br_ratio = float(np.median(np.clip(b_vals / r_vals, 0.0, 1.2)))
+        sat_inv = 1.0 - float(np.median(s_vals)) / 255.0
+        val_norm = float(np.median(v_vals)) / 255.0
+        score = 0.58 * min(1.0, br_ratio) + 0.27 * sat_inv + 0.15 * val_norm
+        return float(max(0.0, min(1.0, score)))
+
+    def _update_3_7_calibration(self, raw_bboxes: dict, raw_confs: dict, blob_pinkness: dict, frame_w: int):
+        """
+        Online self-calibration of #3 red vs #7 pink chromaticity under current stadium lighting.
+        Requires BOTH #3 and #7 simultaneously visible, spatially well-separated, high confidence,
+        and in the expected chromaticity order (p7 > p3 + 0.10) to prevent single-rider misclass contamination.
+        """
+        b3, b7 = raw_bboxes.get("3_red"), raw_bboxes.get("7_pink")
+        if b3 is None or b7 is None:
+            return
+
+        sep_thresh = max(100.0, frame_w * 0.07)
+        dist = math.hypot(
+            (b3[0] + b3[2] - b7[0] - b7[2]) * 0.5,
+            (b3[1] + b3[3] - b7[1] - b7[3]) * 0.5,
+        )
+        if dist < sep_thresh:
+            return
+
+        c3, c7 = raw_confs.get("3_red", 0.0), raw_confs.get("7_pink", 0.0)
+        p3, p7 = blob_pinkness.get("3_red"), blob_pinkness.get("7_pink")
+        if c3 < 0.78 or c7 < 0.78 or p3 is None or p7 is None:
+            return
+        if p7 <= p3 + 0.10:
+            return
+
+        # Conservative steady-state EMA (0.08); slightly faster (0.18) on first clean paired samples after a cut
+        alpha = 0.18 if self._cut_recalib_boost > 0 else 0.08
+        if self._cut_recalib_boost > 0:
+            self._cut_recalib_boost -= 1
+
+        self._ref_pinkness["3_red"] = alpha * p3 + (1.0 - alpha) * self._ref_pinkness["3_red"]
+        self._ref_pinkness["7_pink"] = alpha * p7 + (1.0 - alpha) * self._ref_pinkness["7_pink"]
+        self._calib37_samples = min(self._calib37_samples + 1, 100)
+
+        # Enforce minimum healthy margin so calibration can never invert
+        if self._ref_pinkness["7_pink"] < self._ref_pinkness["3_red"] + 0.14:
+            mid = 0.5 * (self._ref_pinkness["3_red"] + self._ref_pinkness["7_pink"])
+            self._ref_pinkness["3_red"] = max(0.10, mid - 0.07)
+            self._ref_pinkness["7_pink"] = min(0.90, mid + 0.07)
+
+    def _verify_3_7_pair(self, raw_bboxes: dict, raw_confs: dict, frame_bgr: np.ndarray, frame_w: int) -> dict:
+        """
+        Same-frame relative disambiguation for 3_red vs 7_pink under identical lighting.
+        If the blob assigned to #3 is clearly pinker than the blob assigned to #7,
+        apply 2-frame anti-flicker hysteresis (or immediate swap on strong margin) to fix the flip.
+        """
+        pink_by_id = {}
+        if "3_red" in raw_bboxes:
+            pink_by_id["3_red"] = self._compute_pinkness(frame_bgr, raw_bboxes["3_red"])
+        if "7_pink" in raw_bboxes:
+            pink_by_id["7_pink"] = self._compute_pinkness(frame_bgr, raw_bboxes["7_pink"])
+
+        p3 = pink_by_id.get("3_red")
+        p7 = pink_by_id.get("7_pink")
+        if p3 is not None and p7 is not None:
+            delta_invert = p3 - p7  # Positive means #3 looks PINKER than #7 (likely inverted!)
+            min_conf = min(raw_confs.get("3_red", 1.0), raw_confs.get("7_pink", 1.0))
+            if delta_invert > 0.12 and min_conf < 0.85:
+                self._pair37_invert_streak += 1
+                strong_immediate = (delta_invert > 0.22 and min_conf < 0.68)
+                if self._pair37_invert_streak >= 2 or strong_immediate:
+                    raw_bboxes["3_red"], raw_bboxes["7_pink"] = raw_bboxes["7_pink"], raw_bboxes["3_red"]
+                    raw_confs["3_red"], raw_confs["7_pink"] = raw_confs["7_pink"], raw_confs["3_red"]
+                    pink_by_id["3_red"], pink_by_id["7_pink"] = p7, p3
+                    self._pair37_invert_streak = 0
             else:
-                raw_spd = 0.0
-            prev_spd = self._ema_speed.get(p_id, raw_spd)
-            ema_spd = 0.25 * raw_spd + 0.75 * prev_spd
-            self._ema_speed[p_id] = ema_spd
-            speeds[p_id] = ema_spd
+                self._pair37_invert_streak = 0
+        else:
+            self._pair37_invert_streak = 0
 
-        pack_avg = sum(speeds.values()) / max(1, len(speeds))
-        spurt_thresh = max(1.8, bike_len_px * 0.032)
-
-        telemetry = {}
-        for p_id in filtered_bboxes.keys():
-            delta_v = speeds[p_id] - pack_avg
-            is_spurt = (delta_v > spurt_thresh) and (len(filtered_bboxes) >= 2)
-            intensity = max(0.0, min(1.0, (delta_v - spurt_thresh * 0.5) / (spurt_thresh * 2.0))) if is_spurt else 0.0
-            telemetry[p_id] = {
-                "spurt": is_spurt,
-                "spurt_intensity": intensity,
-            }
-        return telemetry
+        self._update_3_7_calibration(raw_bboxes, raw_confs, pink_by_id, frame_w)
+        return pink_by_id
 
     @staticmethod
     def _bbox_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -362,6 +477,49 @@ class KeirinTrackerCore:
                 return (cid_a.split("_")[0], cid_b.split("_")[0])
         return None
 
+    @staticmethod
+    def _is_valid_rider_box(xyxy: np.ndarray, frame_w: int, frame_h: int) -> bool:
+        bw = float(xyxy[2] - xyxy[0])
+        bh = float(xyxy[3] - xyxy[1])
+        if bw < 12.0 or bh < 14.0:
+            return False
+        if (bw * bh) > (frame_w * frame_h * 0.55):
+            return False
+        aspect = bw / max(1.0, bh)
+        if aspect < 0.15 or aspect > 4.5:
+            return False
+        return True
+
+    def _cluster_physical_objects(self, raw_dets: list, iou_thresh: float = 0.58) -> list:
+        """
+        Group overlapping cross-class detections (IoU >= iou_thresh) onto a single physical rider blob.
+        Preserves per-class confidences inside each blob so 1:1 Hungarian matching can pick the globally
+        best rider ID without throwing away secondary class hypotheses (e.g. 3_red vs 7_pink).
+        """
+        if not raw_dets:
+            return []
+        ordered = sorted(raw_dets, key=lambda d: d[1], reverse=True)
+        blobs = []  # [{"xyxy": np.ndarray, "best_conf": float, "cls_confs": {label: conf}}]
+        for label, conf, xyxy in ordered:
+            matched_blob = None
+            best_iou = 0.0
+            for blob in blobs:
+                iou = self._bbox_iou(xyxy, blob["xyxy"])
+                if iou >= iou_thresh and iou > best_iou:
+                    best_iou = iou
+                    matched_blob = blob
+            if matched_blob is not None:
+                prev_c = matched_blob["cls_confs"].get(label, -1.0)
+                if conf > prev_c:
+                    matched_blob["cls_confs"][label] = conf
+            else:
+                blobs.append({
+                    "xyxy": xyxy,
+                    "best_conf": conf,
+                    "cls_confs": {label: conf},
+                })
+        return blobs
+
     def process_detections(
         self,
         frame_bgr: np.ndarray,
@@ -372,17 +530,19 @@ class KeirinTrackerCore:
         check_cut: bool = True,
     ) -> dict:
         """
-        Match raw YOLO detections to target riders with spatial continuity,
-        manual ID swaps, scene-cut reset, axis-separated OneEuroFilter, and diagnostics.
+        Match raw YOLO detections to target riders using:
+        1. Physical-object clustering (prevents 2 rider IDs attaching to 1 cyclist)
+        2. Global 1:1 optimal Hungarian assignment (confidence + spatial continuity)
+        3. Manual ID swaps, scene-cut reset, axis-separated OneEuroFilter, and diagnostics.
         """
         scene_cut = self._detect_scene_cut(frame_bgr) if check_cut else False
         if scene_cut:
-            self.reset(clear_swaps=False)
+            self.reset(clear_swaps=False, decay_calibration=True)
 
         h, w = frame_bgr.shape[:2]
         max_jump_px = max(220.0, w * 0.24)
 
-        candidates = {}  # {mapped_label: [(conf, xyxy), ...]}
+        raw_dets = []  # [(mapped_label, conf, xyxy)]
         debug_boxes = []
 
         for r in results:
@@ -397,36 +557,96 @@ class KeirinTrackerCore:
                 mapped_label = self.swap_map.get(raw_label, raw_label)
                 c = float(conf)
                 debug_boxes.append((mapped_label, c, xyxy))
-                if mapped_label in target_players:
-                    candidates.setdefault(mapped_label, []).append((c, xyxy))
+                if mapped_label in target_players and self._is_valid_rider_box(xyxy, w, h):
+                    raw_dets.append((mapped_label, c, xyxy))
 
-        # Spatial continuity selection per unique rider class
+        # 1. Cluster cross-class overlapping boxes into distinct physical riders
+        blobs = self._cluster_physical_objects(raw_dets, iou_thresh=0.58)
+        target_ids = list(target_players.keys())
+
+        # 2. Build 1:1 Hungarian assignment cost matrix with dummy unmatched columns (cost = 0.0)
+        #    so linear_sum_assignment maximizes total positive match score without forced spurious assignments.
         raw_bboxes = {}
         raw_confs = {}
-        for p_id, cand_list in candidates.items():
-            prev = self.history_bboxes.get(p_id)
-            vel = self.velocities.get(p_id)
-            if prev is not None and not scene_cut:
-                pred = prev + (vel * 0.5 if vel is not None else 0.0)
-                pred_cx = float(pred[0] + pred[2]) * 0.5
-                pred_cy = float(pred[1] + pred[3]) * 0.5
-                best_score = -1e9
-                best_item = None
-                for conf, xyxy in cand_list:
+        if target_ids and blobs:
+            FORBIDDEN = 1e6
+            n_rows, n_cols = len(target_ids), len(blobs)
+            cost = np.full((n_rows, n_cols + n_rows), FORBIDDEN, dtype=float)
+            # Each target rider has a 0.0-cost unmatched dummy option
+            for r_idx in range(n_rows):
+                cost[r_idx, n_cols + r_idx] = 0.0
+
+            # Precompute partner map & blob pinkness for 3_red <-> 7_pink chromaticity disambiguation
+            partner_of = {}
+            for a, b in CONFUSION_PAIRS:
+                partner_of[a] = b
+                partner_of[b] = a
+
+            blob_pink = {}
+            mid_37 = 0.5 * (self._ref_pinkness["3_red"] + self._ref_pinkness["7_pink"])
+            # Ramp chromaticity weight cap conservatively from ±0.12 (uncalibrated) to ±0.22 (4+ clean pairs)
+            calib_progress = min(1.0, self._calib37_samples / 4.0)
+            color_cap = 0.12 + 0.10 * calib_progress
+            for c_idx, blob in enumerate(blobs):
+                if "3_red" in blob["cls_confs"] or "7_pink" in blob["cls_confs"]:
+                    blob_pink[c_idx] = self._compute_pinkness(frame_bgr, blob["xyxy"])
+
+            for r_idx, p_id in enumerate(target_ids):
+                prev = None if scene_cut else self.history_bboxes.get(p_id)
+                vel = None if scene_cut else self.velocities.get(p_id)
+                pred_box = (prev + (vel * 0.5 if vel is not None else 0.0)) if prev is not None else None
+                pred_cx = float(pred_box[0] + pred_box[2]) * 0.5 if pred_box is not None else 0.0
+                pred_cy = float(pred_box[1] + pred_box[3]) * 0.5 if pred_box is not None else 0.0
+                partner_id = partner_of.get(p_id)
+
+                for c_idx, blob in enumerate(blobs):
+                    xyxy = blob["xyxy"]
+                    cls_confs = blob["cls_confs"]
                     cx = float(xyxy[0] + xyxy[2]) * 0.5
                     cy = float(xyxy[1] + xyxy[3]) * 0.5
-                    dist = math.hypot(cx - pred_cx, cy - pred_cy)
-                    # Mild penalty for distant boxes; high-conf detections still recover cleanly
-                    dist_pen = min(0.45, (dist / max_jump_px) * 0.35)
-                    score = conf - dist_pen
-                    if score > best_score:
-                        best_score = score
-                        best_item = (conf, xyxy)
-                if best_item is not None:
-                    raw_confs[p_id], raw_bboxes[p_id] = best_item
-            else:
-                best_item = max(cand_list, key=lambda x: x[0])
-                raw_confs[p_id], raw_bboxes[p_id] = best_item
+
+                    # Bounded 3_red <-> 7_pink chromaticity agreement term ([-color_cap, +color_cap])
+                    color_term = 0.0
+                    if p_id in ("3_red", "7_pink"):
+                        pk = blob_pink.get(c_idx)
+                        if pk is not None:
+                            raw_delta = (mid_37 - pk) if p_id == "3_red" else (pk - mid_37)
+                            color_term = float(np.clip(raw_delta * 1.15, -color_cap, color_cap))
+
+                    if p_id in cls_confs:
+                        score = float(cls_confs[p_id]) + color_term
+                        if pred_box is not None:
+                            dist = math.hypot(cx - pred_cx, cy - pred_cy)
+                            bonus = 0.25 * max(0.0, 1.0 - dist / (0.60 * max_jump_px))
+                            penalty = min(0.45, (dist / max_jump_px) * 0.35)
+                            score += (bonus - penalty)
+                        if score > 0.0:
+                            cost[r_idx, c_idx] = -score
+                    elif partner_id and partner_id in cls_confs:
+                        # Confusion-partner rescue (separated from direct class match):
+                        # guarded by tight spatial lock OR calibrated strong 3<->7 chromaticity margin
+                        if pred_box is not None:
+                            dist = math.hypot(cx - pred_cx, cy - pred_cy)
+                            iou_prev = self._bbox_iou(xyxy, pred_box)
+                            if iou_prev >= 0.25 and dist < (0.35 * max_jump_px):
+                                rescue_score = 0.16 * float(cls_confs[partner_id]) + 0.12 * iou_prev + max(0.0, color_term)
+                                if rescue_score > 0.0:
+                                    cost[r_idx, c_idx] = -rescue_score
+                        elif p_id in ("3_red", "7_pink") and color_term >= max(0.11, color_cap * 0.68):
+                            # First-frame / post-cut rescue if YOLO gave two blobs the same 3_red or 7_pink label
+                            # while chromaticity strongly indicates this blob is the missing partner
+                            cost[r_idx, c_idx] = -(0.12 + color_term)
+
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for r_idx, c_idx in zip(row_ind, col_ind):
+                if c_idx < n_cols and cost[r_idx, c_idx] < 0.0:
+                    p_id = target_ids[r_idx]
+                    blob = blobs[c_idx]
+                    raw_bboxes[p_id] = blob["xyxy"]
+                    raw_confs[p_id] = float(blob["cls_confs"].get(p_id, blob["best_conf"] * 0.5))
+
+            # 3. Same-frame relative 3_red <-> 7_pink pairwise guard + online calibration
+            self._verify_3_7_pair(raw_bboxes, raw_confs, frame_bgr, w)
 
         filtered_bboxes = {}
         opacities = {}
@@ -465,17 +685,14 @@ class KeirinTrackerCore:
                     self.filters.pop(p_id, None)
                     self.history_bboxes.pop(p_id, None)
                     self.velocities.pop(p_id, None)
-                    self._ema_speed.pop(p_id, None)
             else:
                 rider_status[p_id] = {"state": "lost", "conf": 0.0}
 
-        telemetry = self._calculate_spurt(filtered_bboxes) if filtered_bboxes else {}
         confused_pair = self._detect_confusion_pair(raw_bboxes, raw_confs, w)
 
         return {
             "bboxes": filtered_bboxes,
             "opacities": opacities,
-            "telemetry": telemetry,
             "rider_status": rider_status,
             "debug_boxes": debug_boxes,
             "confused_pair": confused_pair,
@@ -672,7 +889,10 @@ class TrackingThread(QThread):
         self._latest_packet = None
         self._pending_ui_signal = False
 
-        self.model_path = str(BASE_DIR / config.get("model_path", "keirin_model_v13.pt"))
+        default_model = "keirin_model_yolo11m_v13.pt"
+        if not (BASE_DIR / default_model).exists():
+            default_model = "keirin_model_v13.pt"
+        self.model_path = str(BASE_DIR / config.get("model_path", default_model))
         self.device, self.use_half = select_inference_device(config.get("device", "auto"))
         self.model = None
 
@@ -790,7 +1010,7 @@ class TrackingThread(QThread):
         # Dummy warm-up pass so first live broadcast frame doesn't hitch
         try:
             dummy = np.zeros((360, 640, 3), dtype=np.uint8)
-            self.model.predict(dummy, conf=0.5, verbose=False, device=self.device, half=self.use_half)
+            self.model.predict(dummy, conf=0.5, verbose=False, device=self.device, **fp16_predict_kwargs(self.use_half))
         except Exception:
             if self.use_half:
                 self.use_half = False
@@ -818,7 +1038,7 @@ class TrackingThread(QThread):
             iou=0.63,
             verbose=False,
             device=self.device,
-            half=self.use_half,
+            **fp16_predict_kwargs(self.use_half),
         )
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -839,7 +1059,6 @@ class TrackingThread(QThread):
                 "frame": frame.copy(),
                 "bboxes": res["bboxes"],
                 "opacities": res["opacities"],
-                "telemetry": res["telemetry"],
                 "debug_boxes": res["debug_boxes"],
                 "confused_pair": res["confused_pair"],
                 "scene_cut": False,
@@ -904,13 +1123,13 @@ class TrackingThread(QThread):
 
                 if do_reset:
                     with self._lock:
-                        self.core.reset(clear_swaps=False)
+                        self.core.reset(clear_swaps=False, reset_calibration=True)
 
                 if is_file and seek_to is not None and cap is not None:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, seek_to)
                     frame_idx = seek_to
                     with self._lock:
-                        self.core.reset(clear_swaps=False)
+                        self.core.reset(clear_swaps=False, decay_calibration=True)
 
                 if is_file and paused:
                     time.sleep(0.05)
@@ -943,7 +1162,7 @@ class TrackingThread(QThread):
                     iou=0.63,
                     verbose=False,
                     device=self.device,
-                    half=self.use_half,
+                    **fp16_predict_kwargs(self.use_half),
                 )
                 infer_ms = (time.perf_counter() - t_inf) * 1000.0
 
@@ -977,7 +1196,6 @@ class TrackingThread(QThread):
                     "frame": frame.copy(),
                     "bboxes": res["bboxes"],
                     "opacities": res["opacities"],
-                    "telemetry": res["telemetry"],
                     "debug_boxes": res["debug_boxes"],
                     "confused_pair": res["confused_pair"],
                     "scene_cut": res["scene_cut"],

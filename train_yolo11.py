@@ -36,12 +36,14 @@ def resolve_device(pref: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train and validate Keirin rider detection YOLO model")
-    parser.add_argument("--model", default="yolov8n.pt", help="Base backbone weights (e.g. yolov8n.pt, yolo11n.pt, yolo11s.pt)")
+    parser.add_argument("--model", default="yolo11m.pt", help="Base backbone weights (e.g. yolo11m.pt, yolo11s.pt, yolo11n.pt)")
     parser.add_argument("--data", required=True, help="Path to dataset data.yaml")
     parser.add_argument("--imgsz", type=int, default=960, help="Training resolution (640/960/1280)")
     parser.add_argument("--epochs", type=int, default=60, help="Training epochs")
     parser.add_argument("--batch", type=int, default=16, help="Batch size (-1 for auto)")
     parser.add_argument("--patience", type=int, default=15, help="Early stopping patience")
+    parser.add_argument("--workers", type=int, default=4, help="Dataloader workers")
+    parser.add_argument("--close-mosaic", type=int, default=15, help="Disable mosaic in final N epochs")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", default="auto", help="auto | 0 | mps | cpu")
     parser.add_argument("--project", default="runs/keirin_train", help="Output runs directory")
@@ -63,11 +65,14 @@ def main() -> int:
         imgsz=args.imgsz,
         batch=args.batch,
         patience=args.patience,
+        workers=args.workers,
         seed=args.seed,
         device=device,
         project=args.project,
         name=args.name,
         exist_ok=True,
+        cos_lr=True,
+        close_mosaic=args.close_mosaic,
         # Color-preserving HSV augmentation so 3_red<->7_pink and 1_white<->5_yellow stay separable
         hsv_h=0.005,
         hsv_s=0.20,

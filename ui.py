@@ -60,7 +60,6 @@ SAMPLE_PREVIEW_IMAGE = "268E923A-EBAC-40DD-A5E6-DBA81CCCAC56_1_101_o.jpeg"
 
 # macOS hardware ANSI virtual keycodes so shortcuts work regardless of Korean/English IME
 MAC_VK_MAP = {
-    0:  "A",  # kVK_ANSI_A (Spurt toggle)
     46: "M",  # kVK_ANSI_M
     17: "T",  # kVK_ANSI_T
     5:  "G",  # kVK_ANSI_G
@@ -78,7 +77,6 @@ MAC_NUM_VK_MAP = {
 }
 
 QT_KEY_MAP = {
-    Qt.Key.Key_A: "A",
     Qt.Key.Key_B: "B",
     Qt.Key.Key_K: "K",
     Qt.Key.Key_M: "M",
@@ -382,9 +380,7 @@ class VideoWidget(QWidget):
         self.image = QImage()
         self.bboxes = {}
         self.opacities = {}
-        self.telemetry = {}
         self.debug_boxes = []
-        self.confused_pair = None
         self.renderer = None
         self.ui_state = {}
         if is_preview:
@@ -399,15 +395,11 @@ class VideoWidget(QWidget):
         qimage: QImage,
         bboxes: dict,
         opacities: dict,
-        telemetry: dict = None,
         debug_boxes: list = None,
-        confused_pair: tuple = None,
     ):
         self.bboxes = bboxes
         self.opacities = opacities
-        self.telemetry = telemetry or {}
         self.debug_boxes = debug_boxes if (self.is_preview and debug_boxes) else []
-        self.confused_pair = confused_pair if self.is_preview else None
         if not self.is_preview or self.preview_enabled:
             self.image = qimage
             self.update()
@@ -488,12 +480,10 @@ class VideoWidget(QWidget):
                 bboxes=self.bboxes,
                 opacities=self.opacities,
                 ui_state=self.ui_state,
-                telemetry=self.telemetry,
                 video_w=draw_w,
                 video_h=draw_h,
                 is_preview=self.is_preview,
                 debug_boxes=self.debug_boxes,
-                confused_pair=self.confused_pair,
             )
 
 
@@ -1011,7 +1001,7 @@ class ControlPanelWindow(QWidget):
     - Right 2-Tab Control Dock ([ON-AIR] / [TUNE · LINEUP]) with 7-Rider Live Matrix
     """
 
-    VARIANT_ORDER = [("A", "TV 방송형"), ("B", "팀 연대형"), ("G", "트랙 링")]
+    VARIANT_ORDER = [("A", "TV 방송형"), ("B", "팀 연대형")]
 
     def __init__(self, config):
         super().__init__()
@@ -1032,11 +1022,12 @@ class ControlPanelWindow(QWidget):
         self.setStyleSheet(ATMOSPHERIC_QSS)
 
         variant = self.config.get("design_variant") or self._saved_settings.get("design_variant", "A")
+        if variant not in ("A", "B"):
+            variant = "A"
         self.ui_state = {
             "design_variant": variant,
             "show_team_lines": True,
             "show_overlays": True,
-            "show_telemetry": True,
             "skyline_rail": bool(self._saved_settings.get("skyline_rail", False)),
             "stabilize_strong": bool(self._saved_settings.get("stabilize_strong", True)),
             "focused_num": None,
@@ -1166,7 +1157,7 @@ class ControlPanelWindow(QWidget):
         self.lbl_status = QLabel("모델 초기화 중...")
         self.lbl_status.setStyleSheet("color: #7dd3fc; font-size: 12px; font-weight: 600; padding: 0 4px;")
         status_row.addWidget(self.lbl_status, 1)
-        lbl_hint = QLabel("우클릭 메뉴 · 단축키 1-7/0, M, T, A, K, S, G, H, B, Shift+R")
+        lbl_hint = QLabel("우클릭 메뉴 · 단축키 1-7/0, M, T, K, S, G, H, B, Shift+R")
         lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
         status_row.addWidget(lbl_hint)
         left_col.addLayout(status_row)
@@ -1473,18 +1464,16 @@ class ControlPanelWindow(QWidget):
         toggle_grid.setSpacing(7)
 
         self.btn_team_lines = self._make_toggle_btn("연대 연결선 (T)", self.toggle_team_lines)
-        self.btn_telemetry = self._make_toggle_btn("스퍼트 표시 (A)", self.toggle_telemetry)
         self.btn_bg_mode = self._make_toggle_btn("배경: 영상 (G)", self.cycle_bg_mode, checkable=False)
         self.btn_overlay = self._make_toggle_btn("오버레이 ON (H)", self.toggle_overlays)
         self.btn_skyline = self._make_toggle_btn("스카이라인 레일 (K)", self.toggle_skyline_rail)
         self.btn_stabilize = self._make_toggle_btn("흔들림 억제: 강함 (S)", self.toggle_stabilize)
 
         toggle_grid.addWidget(self.btn_team_lines, 0, 0)
-        toggle_grid.addWidget(self.btn_telemetry, 0, 1)
+        toggle_grid.addWidget(self.btn_overlay, 0, 1)
         toggle_grid.addWidget(self.btn_bg_mode, 1, 0)
-        toggle_grid.addWidget(self.btn_overlay, 1, 1)
-        toggle_grid.addWidget(self.btn_skyline, 2, 0)
-        toggle_grid.addWidget(self.btn_stabilize, 2, 1)
+        toggle_grid.addWidget(self.btn_skyline, 1, 1)
+        toggle_grid.addWidget(self.btn_stabilize, 2, 0, 1, 2)
         lay.addLayout(toggle_grid)
 
         # Guarded Cut / Tracker Reset + Program Output Controls
@@ -1777,7 +1766,6 @@ class ControlPanelWindow(QWidget):
 
         for lbl, key, fn in [
             ("연대 연결선 표시 (T)", "show_team_lines", self.toggle_team_lines),
-            ("스퍼트 표시 (A)", "show_telemetry", self.toggle_telemetry),
             ("스카이라인 레일 (K)", "skyline_rail", self.toggle_skyline_rail),
             ("흔들림 강하게 억제 (S)", "stabilize_strong", self.toggle_stabilize),
             ("디버그 BBox · Preview 전용 (B)", "show_debug_bbox", self.toggle_debug_bbox),
@@ -1869,7 +1857,6 @@ class ControlPanelWindow(QWidget):
             return True
 
         shortcut_map = {
-            "A": self.toggle_telemetry,
             "B": self.toggle_debug_bbox,
             "M": self.cycle_design_variant,
             "T": self.toggle_team_lines,
@@ -1917,7 +1904,6 @@ class ControlPanelWindow(QWidget):
 
         self.btn_swap_mode.setChecked(self._swap_mode)
         self.btn_team_lines.setChecked(self.ui_state["show_team_lines"])
-        self.btn_telemetry.setChecked(self.ui_state["show_telemetry"])
         self.btn_skyline.setChecked(self.ui_state["skyline_rail"])
         self.btn_stabilize.setChecked(self.ui_state["stabilize_strong"])
         self.btn_stabilize.setText(
@@ -2036,10 +2022,6 @@ class ControlPanelWindow(QWidget):
     def toggle_team_lines(self):
         self.ui_state["show_team_lines"] = not self.ui_state["show_team_lines"]
         self._notify("연대 연결선 ON" if self.ui_state["show_team_lines"] else "연대 연결선 OFF")
-
-    def toggle_telemetry(self):
-        self.ui_state["show_telemetry"] = not self.ui_state["show_telemetry"]
-        self._notify("스퍼트 표시 ON" if self.ui_state["show_telemetry"] else "스퍼트 표시 OFF")
 
     def toggle_skyline_rail(self):
         self.ui_state["skyline_rail"] = not self.ui_state["skyline_rail"]
@@ -2333,16 +2315,14 @@ class ControlPanelWindow(QWidget):
         cv_img = pkt["frame"]
         bboxes = pkt["bboxes"]
         opacities = pkt["opacities"]
-        telemetry = pkt["telemetry"]
         debug_boxes = pkt.get("debug_boxes")
-        confused_pair = pkt.get("confused_pair")
 
         if pkt.get("scene_cut"):
             self.renderer.reset_smoothing()
 
         h, w, ch = cv_img.shape
         # Compute smoothed 1920x1080 logical layout ONCE per video frame
-        self.renderer.update_layout(w, h, bboxes, self.ui_state, telemetry, advance_time=True)
+        self.renderer.update_layout(w, h, bboxes, self.ui_state, advance_time=True)
 
         # Skip expensive BGR->RGB conversion when both preview & output are in non-video mode
         bg_mode = self.ui_state.get("bg_mode", "video")
@@ -2352,24 +2332,18 @@ class ControlPanelWindow(QWidget):
         else:
             qimg = QImage(w, h, QImage.Format.Format_RGB888)
 
-        self.preview_widget.update_frame(
-            qimg, bboxes, opacities, telemetry, debug_boxes=debug_boxes, confused_pair=confused_pair
-        )
+        self.preview_widget.update_frame(qimg, bboxes, opacities, debug_boxes=debug_boxes)
         if self.output_window.isVisible():
-            self.output_window.video_widget.update_frame(qimg, bboxes, opacities, telemetry)
+            self.output_window.video_widget.update_frame(qimg, bboxes, opacities)
 
         # Asynchronous NDI Straight RGBA push (never blocks GUI!)
         if bg_mode == "alpha" and self.alpha_sender.backend == "ndi":
-            rgba_img = self.renderer.render_rgba_overlay(
-                w, h, bboxes, opacities, dict(self.ui_state), telemetry
-            )
+            rgba_img = self.renderer.render_rgba_overlay(w, h, bboxes, opacities, dict(self.ui_state))
             self.alpha_sender.send_qimage(rgba_img)
 
         # Optional manual recording (only when user clicked REC)
         if self.export_worker is not None and not self.btn_play_pause.isChecked():
-            rendered_bgr = self.renderer.render_to_cv_frame(
-                cv_img, bboxes, opacities, dict(self.ui_state), telemetry
-            )
+            rendered_bgr = self.renderer.render_to_cv_frame(cv_img, bboxes, opacities, dict(self.ui_state))
             self.export_worker.enqueue(rendered_bgr)
 
     # --- 3Hz Low-Overhead Engineering Diagnostics & Rider LED Updater ---
@@ -2733,7 +2707,6 @@ class Wizard(QWidget):
         for code, text in [
             ("A", "TV 방송형 · 고대비 대형"),
             ("B", "팀 연대형 · 훈련지 배지"),
-            ("G", "트랙 링 · 바닥 AR"),
         ]:
             b = QPushButton(text)
             b.setCheckable(True)

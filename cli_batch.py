@@ -28,6 +28,7 @@ from renderer import Renderer
 from tracking import (
     BASE_DIR,
     KeirinTrackerCore,
+    fp16_predict_kwargs,
     process_team_data,
     select_inference_device,
     validate_model_schema,
@@ -139,7 +140,6 @@ def process_single_video(
         "design_variant": preset,
         "show_team_lines": True,
         "show_overlays": True,
-        "show_telemetry": True,
         "skyline_rail": False,
         "stabilize_strong": stabilize_strong,
         "focused_num": None,
@@ -163,16 +163,16 @@ def process_single_video(
                 iou=0.63,
                 verbose=False,
                 device=device,
-                half=use_half,
+                **fp16_predict_kwargs(use_half),
             )
             res = core.process_detections(
                 frame, results, model.names, players, frame_count / fps, check_cut=True
             )
             if res["scene_cut"]:
                 renderer.reset_smoothing()
-            renderer.update_layout(w, h, res["bboxes"], ui_state, res["telemetry"], advance_time=True)
+            renderer.update_layout(w, h, res["bboxes"], ui_state, advance_time=True)
             out_bgr = renderer.render_to_cv_frame(
-                frame, res["bboxes"], res["opacities"], ui_state, res["telemetry"]
+                frame, res["bboxes"], res["opacities"], ui_state
             )
             writer.write(out_bgr)
     finally:
@@ -194,10 +194,13 @@ def main(argv=None) -> int:
     parser.add_argument("--output-dir", required=True, help="Directory to write rendered MP4s")
     parser.add_argument("--pattern", default="*.mp4,*.mxf,*.mov,*.mkv", help="Comma-separated glob patterns (case-insensitive)")
     parser.add_argument("--recursive", action="store_true", help="Search subdirectories recursively")
-    parser.add_argument("--model", default=str(BASE_DIR / "keirin_model_v13.pt"), help="Path to YOLO .pt/.engine weights")
+    default_model = BASE_DIR / "keirin_model_yolo11m_v13.pt"
+    if not default_model.exists():
+        default_model = BASE_DIR / "keirin_model_v13.pt"
+    parser.add_argument("--model", default=str(default_model), help="Path to YOLO .pt/.engine weights")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"], help="Inference device")
     parser.add_argument("--conf", type=float, default=0.22, help="YOLO confidence threshold")
-    parser.add_argument("--preset", default="A", choices=["A", "B", "G"], help="Broadcast overlay preset")
+    parser.add_argument("--preset", default="A", choices=["A", "B"], help="Broadcast overlay preset")
     parser.add_argument("--lineup-json", default=None, help="Optional race lineup JSON path")
     parser.add_argument("--shard", default="", help="Optional shard slice, e.g. 1/8")
     parser.add_argument("--resume-manifest", default="", help="Optional JSONL manifest path to skip completed videos")

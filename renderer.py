@@ -8,7 +8,7 @@ import numpy as np
 from PyQt6.QtCore import Qt, QRectF, QPointF
 from PyQt6.QtGui import (
     QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen,
-    QPolygonF, QRadialGradient
+    QPolygonF
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -17,18 +17,19 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_FONT = "Malgun Gothic" if sys.platform == "win32" else "Apple SD Gothic Neo"
 LATIN_FONT = "Roboto" if sys.platform != "win32" else "Segoe UI"
 
-# Load exported Al Jazeera DTCG tokens with safe defaults
+
 def _load_design_colors() -> dict:
     defaults = {
         "primary": "#fa9000",       # Al Jazeera broadcast orange
         "on-primary": "#ffffff",
-        "live-red": "#c31833",      # Al Jazeera live / spurt red
         "ink": "#000000",           # Pure black high-contrast ink
         "charcoal": "#333333",
         "slate": "#595959",
         "canvas": "#ffffff",        # 100% opaque white card
         "soft": "#f0f0f0",          # Neutral chip fill
         "hairline": "#d8d8d8",
+        "rail-teal": "#00cbca",     # Al Jazeera secondary alliance rail
+        "select-gold": "#ffc500",   # Al Jazeera tertiary alliance rail
     }
     tokens_path = BASE_DIR / "design-tokens.json"
     if tokens_path.exists():
@@ -48,13 +49,17 @@ _TOKENS = _load_design_colors()
 
 AJ_PRIMARY = QColor(_TOKENS["primary"])
 AJ_ON_PRIMARY = QColor(_TOKENS["on-primary"])
-AJ_LIVE_RED = QColor(_TOKENS["live-red"])
 AJ_INK = QColor(_TOKENS["ink"])
 AJ_CHARCOAL = QColor(_TOKENS["charcoal"])
 AJ_SLATE = QColor(_TOKENS["slate"])
 AJ_CANVAS = QColor(_TOKENS["canvas"])
 AJ_SOFT = QColor(_TOKENS["soft"])
 AJ_HAIRLINE = QColor(_TOKENS["hairline"])
+AJ_ALLIANCE_PALETTE = [
+    QColor(_TOKENS["primary"]),      # #fa9000 Al Jazeera Broadcast Orange
+    QColor(_TOKENS["rail-teal"]),    # #00cbca Broadcast Cyan
+    QColor(_TOKENS["select-gold"]),  # #ffc500 Broadcast Gold
+]
 
 # Official Keirin uniform colors (1-7) tuned for WCAG AAA contrast on TV broadcast
 KEIRIN_COLORS = {
@@ -83,12 +88,12 @@ def _is_bright(rgb) -> bool:
 
 class Renderer:
     """
-    Senior-friendly On-Air Broadcast Renderer based on Al Jazeera DESIGN.md:
-    - 100% opaque white (#ffffff) cards with thick black (#000000) outlines
+    Senior-friendly Flat On-Air Broadcast Renderer based on Al Jazeera DESIGN.md:
+    - 100% opaque flat white (#ffffff) cards with crisp black (#000000) outlines (no drop shadow)
+    - Uniform 3-character Korean name width (automatic expansion for 4+ character names)
     - Single 1920x1080 logical layout calculation per frame (zero multi-window jitter)
-    - Resolution-normalized typography (1080p reference) for WYSIWYG Preview & Broadcast
     - 2-Pass rendering: all leader lines strictly beneath all rider tags
-    - Zero rank calculation or timing tower dependency
+    - Zero rank calculation or spurt overlay clutter
     """
 
     LOGICAL_W = 1920.0
@@ -96,8 +101,6 @@ class Renderer:
 
     def __init__(self, config):
         self.config = config
-        # Per-rider smoothed tag positions, vertical anchor baseline, slot hysteresis & skyline rail
-        # ALL stored strictly in 1920x1080 logical video coordinates (immune to multi-window resize!)
         self._smooth_tag_pos = {}
         self._smooth_anchor_y = {}
         self._tag_slot_tier = {}   # {p_id: (tier_int, hold_frames)}
@@ -111,7 +114,7 @@ class Renderer:
         self._layout_valid = False
 
     def reset_smoothing(self):
-        """Clear temporal smoothing state (e.g., race switch or seek)."""
+        """Clear temporal smoothing state (e.g., race switch, cut, or seek)."""
         self._smooth_tag_pos.clear()
         self._smooth_anchor_y.clear()
         self._tag_slot_tier.clear()
@@ -125,7 +128,6 @@ class Renderer:
         src_h: int,
         bboxes: dict,
         ui_state: dict = None,
-        telemetry: dict = None,
         advance_time: bool = True,
     ):
         """
@@ -144,7 +146,6 @@ class Renderer:
 
         ui_state = ui_state or {}
         variant = ui_state.get("design_variant", self.config.get("design_variant", "A"))
-        show_telemetry = ui_state.get("show_telemetry", True)
         skyline_rail = ui_state.get("skyline_rail", False)
         focused_num = ui_state.get("focused_num", None)
         stabilize_strong = ui_state.get("stabilize_strong", True)
@@ -175,7 +176,6 @@ class Renderer:
             1.0,
             focused_num=focused_num,
             skyline_rail=skyline_rail,
-            telemetry=telemetry if show_telemetry else None,
             stabilize_strong=stabilize_strong,
             advance_time=advance_time,
         )
@@ -197,7 +197,6 @@ class Renderer:
             "bib": _px_font(DEFAULT_FONT, 30.0, QFont.Weight.Black),
             "name": _px_font(DEFAULT_FONT, 27.0, QFont.Weight.ExtraBold),
             "chip": _px_font(DEFAULT_FONT, 18.0, QFont.Weight.Bold),
-            "spurt": _px_font(DEFAULT_FONT, 18.0, QFont.Weight.Black),
             "focus_num": _px_font(DEFAULT_FONT, 42.0, QFont.Weight.Black),
             "focus_name": _px_font(DEFAULT_FONT, 34.0, QFont.Weight.ExtraBold),
             "focus_meta": _px_font(DEFAULT_FONT, 20.0, QFont.Weight.Bold),
@@ -222,22 +221,17 @@ class Renderer:
         bboxes: dict,
         opacities: dict = None,
         ui_state: dict = None,
-        telemetry: dict = None,
         video_w: int = None,
         video_h: int = None,
         is_preview: bool = False,
         debug_boxes: list = None,
-        confused_pair: tuple = None,
     ):
         ui_state = ui_state or {}
         show_overlays = ui_state.get("show_overlays", True)
 
         opacities = opacities or {p_id: 1.0 for p_id in bboxes}
-        telemetry = telemetry or {}
         variant = ui_state.get("design_variant", self.config.get("design_variant", "A"))
         show_team_lines = ui_state.get("show_team_lines", True)
-        show_telemetry = ui_state.get("show_telemetry", True)
-        skyline_rail = ui_state.get("skyline_rail", False)
         focused_num = ui_state.get("focused_num", None)  # '1'..'7' or None
         muted_nums = set(ui_state.get("muted_nums") or ())
 
@@ -253,7 +247,6 @@ class Renderer:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        # Filter out muted riders cleanly
         active_bboxes = {
             p_id: b for p_id, b in (bboxes or {}).items()
             if p_id.split("_")[0] not in muted_nums
@@ -269,9 +262,6 @@ class Renderer:
                     x2 * scale_x + x_offset,
                     y2 * scale_y + y_offset,
                 )
-
-            if variant == "G":
-                self._draw_ground_rings(painter, transformed, opacities, focused_num, scale)
 
             # Reuse frame-once 1920x1080 logical layout when available (zero multi-window jitter!)
             if self._layout_valid and set(self._cached_logical_rects.keys()) == set(transformed.keys()):
@@ -289,7 +279,7 @@ class Renderer:
             else:
                 src_w = int(round(vw / scale_x)) if scale_x > 1e-6 else int(vw)
                 src_h = int(round(vh / scale_y)) if scale_y > 1e-6 else int(vh)
-                self.update_layout(src_w, src_h, active_bboxes, ui_state=ui_state, telemetry=telemetry, advance_time=True)
+                self.update_layout(src_w, src_h, active_bboxes, ui_state=ui_state, advance_time=True)
                 sx_map = vw / self.LOGICAL_W
                 sy_map = vh / self.LOGICAL_H
                 tag_rects = {
@@ -302,7 +292,7 @@ class Renderer:
                     for p_id, lr in self._cached_logical_rects.items()
                 }
 
-            # Team / training-ground alliance arcs underneath leader lines and tags
+            # Team / training-ground alliance broadcast arcs underneath leader lines and tags
             if show_team_lines:
                 self._draw_team_energy_lines(painter, transformed, opacities, focused_num, scale)
 
@@ -323,10 +313,9 @@ class Renderer:
                     tag_rect=tag_rects[p_id],
                     alpha=alpha,
                     scale=scale,
-                    t_info=telemetry.get(p_id) if show_telemetry else None,
                 )
 
-            # PASS 2: Draw ALL opaque high-contrast rider tags on top
+            # PASS 2: Draw ALL opaque flat broadcast rider tags on top
             for p_id in sorted_ids:
                 alpha = float(opacities.get(p_id, 1.0))
                 if alpha <= 0.02:
@@ -343,23 +332,11 @@ class Renderer:
                     is_focused=(focused_num == bib_num),
                     fonts=fonts,
                     scale=scale,
-                    t_info=telemetry.get(p_id) if show_telemetry else None,
                 )
 
-            # Preview-ONLY confusion pair indicator (NEVER drawn on Program Output / NDI / Export)
-            if is_preview and confused_pair:
-                pair_set = set(confused_pair)
-                badge_txt = f"{confused_pair[0]}↔{confused_pair[1]}?"
-                for p_id in sorted_ids:
-                    if p_id.split("_")[0] in pair_set and p_id in tag_rects:
-                        self._draw_preview_confusion_ring(painter, tag_rects[p_id], badge_txt, fonts["chip"], scale)
-
-        # Off-track HUD: Al Jazeera Broadcast Focus Card (bottom-center, Title Safe 5%)
+        # Off-track HUD: Al Jazeera Flat Broadcast Focus Card (bottom-center, Title Safe 5%)
         if show_overlays and focused_num and focused_num not in muted_nums:
-            self._draw_focus_card(
-                painter, video_rect, focused_num, fonts, scale,
-                telemetry=telemetry if show_telemetry else None,
-            )
+            self._draw_focus_card(painter, video_rect, focused_num, fonts, scale)
 
         # Preview-ONLY diagnostic overlays (Debug BBoxes + Title Safe 90% guides)
         if is_preview:
@@ -376,7 +353,6 @@ class Renderer:
         bboxes: dict,
         opacities: dict = None,
         ui_state: dict = None,
-        telemetry: dict = None,
     ) -> np.ndarray:
         """Render the exact same broadcast overlay directly onto a BGR OpenCV frame."""
         h, w, _ = frame_bgr.shape
@@ -395,7 +371,6 @@ class Renderer:
             bboxes=bboxes,
             opacities=opacities,
             ui_state=ui_state,
-            telemetry=telemetry,
             video_w=w,
             video_h=h,
         )
@@ -413,10 +388,8 @@ class Renderer:
         bboxes: dict,
         opacities: dict = None,
         ui_state: dict = None,
-        telemetry: dict = None,
     ) -> QImage:
         """Render overlays onto a transparent RGBA canvas for NDI / Alpha streaming."""
-        # Render internally in premultiplied RGBA for clean Qt antialiasing, then return Straight RGBA8888
         qimg = QImage(width, height, QImage.Format.Format_RGBA8888_Premultiplied)
         qimg.fill(Qt.GlobalColor.transparent)
         painter = QPainter(qimg)
@@ -431,7 +404,6 @@ class Renderer:
             bboxes=bboxes,
             opacities=opacities,
             ui_state=ui_state,
-            telemetry=telemetry,
             video_w=width,
             video_h=height,
         )
@@ -439,7 +411,7 @@ class Renderer:
         return qimg.convertToFormat(QImage.Format.Format_RGBA8888)
 
     # ------------------------------------------------------------------
-    # Anti-Overlap Layout (Rank-Free + Heavy Vertical Stabilization in 1920x1080)
+    # Anti-Overlap Layout (Unified Sticky 2-Tier Zigzag + 3-Char Width)
     # ------------------------------------------------------------------
     def _compute_tag_layout(
         self,
@@ -450,16 +422,16 @@ class Renderer:
         scale: float,
         focused_num=None,
         skyline_rail=False,
-        telemetry=None,
         stabilize_strong: bool = True,
         advance_time: bool = True,
     ):
         players_cfg = self.config.get("players", {})
         team_data = self.config.get("player_team_data", {})
-        telemetry = telemetry or {}
         fm_name = QFontMetrics(fonts["name"])
         fm_chip = QFontMetrics(fonts["chip"])
-        fm_spurt = QFontMetrics(fonts["spurt"])
+
+        # Fixed 3-character Korean reference width; only 4+ character names expand as exception
+        w_3char = fm_name.horizontalAdvance("가나다") * 1.05
 
         tag_h = (58.0 if variant == "B" else 54.0) * scale
         margin_x = max(12.0, video_rect.width() * 0.035)
@@ -472,23 +444,32 @@ class Renderer:
         min_y = video_rect.top() + margin_y
         max_y_bound = video_rect.bottom() - margin_y
 
-        # Stabilization tuning (Strong = broadcast rail-like stability; Standard = balanced)
-        hold_required = 48 if stabilize_strong else 22
-        drop_clear_x = 38.0 if stabilize_strong else 24.0
+        # Calm hysteresis for returning from Tier 1 -> Tier 0 when truly clear (~0.4s)
+        drop_hold_required = 14 if stabilize_strong else 8
+        drop_clear_x = 32.0 * scale
+        pad_x_tier = 10.0 * scale
+
         anchor_dead_y = (22.0 if stabilize_strong else 10.0) * scale
         anchor_alpha_y = 0.04 if stabilize_strong else 0.10
-        rail_dead_y = (28.0 if stabilize_strong else 14.0) * scale
-        rail_alpha_y = 0.025 if stabilize_strong else 0.06
+        rail_dead_y = (26.0 if stabilize_strong else 12.0) * scale
+        rail_alpha_y = 0.035 if stabilize_strong else 0.07
         dead_x = (4.5 if stabilize_strong else 2.5) * scale
         alpha_x = 0.18 if stabilize_strong else 0.26
-        dead_y = (22.0 if stabilize_strong else 10.0) * scale
-        alpha_y = 0.045 if stabilize_strong else 0.10
-        tier_alpha_y = 0.085 if stabilize_strong else 0.15
+        dead_y = (18.0 if stabilize_strong else 9.0) * scale
+        alpha_y = 0.05 if stabilize_strong else 0.10
+        # Crisp vertical tier glide (finishes in ~6 frames without lingering halfway)
+        tier_alpha_y = 0.28 if stabilize_strong else 0.36
+
+        # Use a unified horizontal rail baseline whenever riders are roughly on one horizontal band
+        # (standard side-panning broadcast view) or skyline_rail is toggled on.
+        all_y1 = [b[1] for b in transformed.values()]
+        peloton_span_y = (max(all_y1) - min(all_y1)) if len(all_y1) >= 2 else 0.0
+        use_unified_rail = skyline_rail or (peloton_span_y <= 185.0 * scale)
 
         rail_base_y = None
-        if skyline_rail and transformed:
-            peloton_top = min(b[1] for b in transformed.values())
-            raw_rail_y = max(min_y + tier_step, min(max_y_bound - tag_h, peloton_top - tag_h - 36.0 * scale))
+        if use_unified_rail and all_y1:
+            peloton_top = min(all_y1)
+            raw_rail_y = max(min_y + tier_step, min(max_y_bound - tag_h, peloton_top - tag_h - 32.0 * scale))
             if self._smooth_rail_y is None or abs(raw_rail_y - self._smooth_rail_y) > 260.0 * scale:
                 self._smooth_rail_y = raw_rail_y
             elif advance_time and abs(raw_rail_y - self._smooth_rail_y) >= rail_dead_y:
@@ -497,54 +478,36 @@ class Renderer:
         else:
             self._smooth_rail_y = None
 
-        # Rank-free deterministic priority: Focused spotlight rider first, then bib number 1->7
-        def _priority_key(pid):
-            num_str = pid.split("_")[0]
-            num_int = int(num_str) if num_str.isdigit() else 99
-            is_not_focused = 0 if (focused_num and num_str == focused_num) else 1
-            return (is_not_focused, num_int)
-
-        ordered = sorted(transformed.keys(), key=_priority_key)
-        placed_rects = []
-        target_rects = {}
-        tier_changed_ids = set()
-
-        def _collides(cand: QRectF, pad_x: float = 8.0) -> bool:
-            px = pad_x * scale
-            for other in placed_rects:
-                if cand.intersects(other.adjusted(-px, -gap_y * 0.85, px, gap_y * 0.85)):
-                    return True
-            return False
-
-        for p_id in ordered:
-            x1, y1, x2, y2 = transformed[p_id]
+        # Precompute horizontal geometry (tx, tag_w) and per-rider base_y
+        geom = {}
+        for p_id, (x1, y1, x2, y2) in transformed.items():
             cx = (x1 + x2) * 0.5
             bib_num = p_id.split("_")[0]
             p_info = players_cfg.get(p_id, {})
             t_info = team_data.get(p_id, {})
-            tel = telemetry.get(p_id)
-            is_spurt = bool(tel and tel.get("spurt"))
             name = (p_info.get("text1") or "").strip()
             is_shared = bool(t_info.get("is_shared", False))
             abbr = (t_info.get("team_abbr") or "").strip()[:3]
 
-            spurt_w = (fm_spurt.horizontalAdvance("▲") + 10.0 * scale) if is_spurt else 0.0
             label = name if name else f"{bib_num}번"
+            # Uniform 3-character width; expand only when rider name is 4+ characters
+            name_slot_w = w_3char if len(label) <= 3 else (fm_name.horizontalAdvance(label) * 1.06)
 
             if variant == "B":
-                shape_w = 42.0 * scale
-                bib_w = 38.0 * scale
-                name_w = fm_name.horizontalAdvance(label)
-                tag_w = max(160.0 * scale, shape_w + bib_w + name_w + spurt_w + 34.0 * scale)
+                shape_w = 38.0 * scale
+                bib_w = 36.0 * scale
+                tag_w = 8.0 * scale + shape_w + 8.0 * scale + bib_w + 10.0 * scale + name_slot_w + 12.0 * scale
             else:
                 bib_w = 44.0 * scale
-                name_w = fm_name.horizontalAdvance(label)
-                chip_w = (fm_chip.horizontalAdvance(abbr) + 22.0 * scale) if (is_shared and abbr) else 0.0
-                tag_w = max(136.0 * scale, bib_w + name_w + chip_w + spurt_w + 30.0 * scale)
+                left_pad = 10.0 * scale
+                if is_shared and abbr:
+                    chip_w = fm_chip.horizontalAdvance(abbr) * 1.06 + 14.0 * scale
+                    tag_w = bib_w + left_pad + name_slot_w + 7.0 * scale + chip_w + 8.0 * scale
+                else:
+                    tag_w = bib_w + left_pad + name_slot_w + 12.0 * scale
 
             tx = max(min_x, min(max_x_bound - tag_w, cx - tag_w * 0.5))
 
-            # Heavily damped per-rider vertical baseline (absorbs pedaling & YOLO y1 bounce)
             raw_base_y = max(min_y, min(max_y_bound - tag_h, y1 - tag_h - 26.0 * scale))
             if p_id not in self._smooth_anchor_y or abs(raw_base_y - self._smooth_anchor_y[p_id]) > 240.0 * scale:
                 self._smooth_anchor_y[p_id] = raw_base_y
@@ -552,56 +515,82 @@ class Renderer:
                 self._smooth_anchor_y[p_id] += (raw_base_y - self._smooth_anchor_y[p_id]) * anchor_alpha_y
 
             base_y = rail_base_y if rail_base_y is not None else self._smooth_anchor_y[p_id]
+            geom[p_id] = (tx, tag_w, base_y)
 
-            prev_tier, hold_frames = self._tag_slot_tier.get(p_id, (0, 0))
-            req_tier = 0
-            while req_tier < 6:
-                cand_y = max(min_y, base_y - req_tier * tier_step)
-                if not _collides(QRectF(tx, cand_y, tag_w, tag_h), pad_x=8.0):
+        # Sort spatially LEFT -> RIGHT (never by bib number, preventing arbitrary floor flips)
+        ordered = sorted(geom.keys(), key=lambda pid: (geom[pid][0], pid))
+
+        def _collides_list(cand: QRectF, rect_list: list, px: float = pad_x_tier, py: float = gap_y * 0.85) -> bool:
+            for other in rect_list:
+                if cand.intersects(other.adjusted(-px, -py, px, py)):
+                    return True
+            return False
+
+        # Sticky 2-Tier Zigzag: preserve each rider's current floor (0 or 1) whenever collision-free,
+        # so crossing riders stay on their established floors instead of swapping up/down.
+        placed_rects = []
+        target_rects = {}
+        tier_changed_ids = set()
+
+        for p_id in ordered:
+            tx, tag_w, base_y = geom[p_id]
+            prev_tier, clear_frames = self._tag_slot_tier.get(p_id, (0, 0))
+
+            # Check if Tier 0 is globally wide-open across all other riders' X spans
+            # (so an isolated rider on Tier 1 cleanly settles back down to Tier 0).
+            t0_globally_open = True
+            for other_id, (otx, otw, _) in geom.items():
+                if other_id == p_id:
+                    continue
+                if not (tx + tag_w + drop_clear_x < otx or tx > otx + otw + drop_clear_x):
+                    t0_globally_open = False
                     break
-                req_tier += 1
 
-            chosen_tier = req_tier
-            if req_tier < prev_tier:
-                can_drop = (hold_frames >= hold_required) and (
-                    not _collides(QRectF(tx, max(min_y, base_y - req_tier * tier_step), tag_w, tag_h), pad_x=drop_clear_x)
-                )
-                if not can_drop:
-                    keep_y = max(min_y, base_y - prev_tier * tier_step)
-                    if not _collides(QRectF(tx, keep_y, tag_w, tag_h), pad_x=8.0):
-                        chosen_tier = prev_tier
-                        if advance_time:
-                            hold_frames += 1
-                    else:
-                        chosen_tier = req_tier
-                        hold_frames = 0
+            if prev_tier == 1:
+                if t0_globally_open:
+                    if advance_time:
+                        clear_frames = min(clear_frames + 1, 100)
                 else:
-                    hold_frames = 0
-            elif req_tier > prev_tier:
-                hold_frames = 0
+                    clear_frames = 0
+                if t0_globally_open and clear_frames >= drop_hold_required:
+                    pref_tiers = (0, 1, 2, 3, 4)
+                else:
+                    # Sticky: keep Tier 1 before trying Tier 0 (avoids swapping with Tier 0 neighbor)
+                    pref_tiers = (1, 0, 2, 3, 4)
             else:
-                if advance_time:
-                    hold_frames = min(hold_frames + 1, 200)
+                clear_frames = 0
+                pref_tiers = (0, 1, 2, 3, 4)
+
+            chosen_tier = None
+            chosen_rect = None
+            for t in pref_tiers:
+                cand_y = max(min_y, base_y - t * tier_step)
+                cand_rect = QRectF(tx, cand_y, tag_w, tag_h)
+                if not _collides_list(cand_rect, placed_rects, px=pad_x_tier):
+                    chosen_tier = t
+                    chosen_rect = cand_rect
+                    break
+
+            if chosen_rect is None:
+                chosen_tier = 0
+                chosen_rect = self._find_clear_slot(
+                    QRectF(tx, base_y, tag_w, tag_h),
+                    placed_rects,
+                    tier_step,
+                    min_x,
+                    max_x_bound,
+                    min_y,
+                    max_y_bound,
+                    scale,
+                )
 
             if chosen_tier != prev_tier:
                 tier_changed_ids.add(p_id)
-            self._tag_slot_tier[p_id] = (chosen_tier, hold_frames)
+                clear_frames = 0
+            self._tag_slot_tier[p_id] = (chosen_tier, clear_frames)
 
-            ty = max(min_y, base_y - chosen_tier * tier_step)
-            rect = QRectF(tx, ty, tag_w, tag_h)
-
-            if _collides(rect, pad_x=6.0):
-                for other in placed_rects:
-                    if rect.intersects(other.adjusted(-6.0 * scale, -gap_y * 0.5, 6.0 * scale, gap_y * 0.5)):
-                        nudge_x = other.right() + 10.0 * scale
-                        if nudge_x + tag_w <= max_x_bound:
-                            rect.moveLeft(nudge_x)
-                        else:
-                            rect.moveLeft(max(min_x, other.left() - tag_w - 10.0 * scale))
-                        break
-
-            placed_rects.append(rect)
-            target_rects[p_id] = rect
+            placed_rects.append(chosen_rect)
+            target_rects[p_id] = chosen_rect
 
         active_ids = set(target_rects.keys())
         for stale_id in list(self._smooth_tag_pos.keys()):
@@ -630,21 +619,105 @@ class Renderer:
                         sx, sy = tx, ty
                     else:
                         sx = px if abs(dx) < dead_x else (px + dx * alpha_x)
-                        if p_id in tier_changed_ids or abs(dy) >= tag_h * 0.55:
+                        if p_id in tier_changed_ids or abs(dy) >= tag_h * 0.35:
                             sy = py + dy * tier_alpha_y
                         else:
                             sy = py if abs(dy) < dead_y else (py + dy * alpha_y)
             self._smooth_tag_pos[p_id] = (sx, sy)
             tag_rects[p_id] = QRectF(sx, sy, target.width(), target.height())
 
+        # Gentle anti-overlap guard: if a mid-glide tag briefly touches an already-placed tag,
+        # advance it straight to its guaranteed-clear target Y instead of teleporting to an extra tier!
+        final_placed = []
+        for p_id in ordered:
+            rect = QRectF(tag_rects[p_id])
+            if _collides_list(rect, final_placed, px=5.0 * scale, py=gap_y * 0.5):
+                t_rect = target_rects[p_id]
+                cand = QRectF(rect.left(), t_rect.top(), rect.width(), rect.height())
+                if not _collides_list(cand, final_placed, px=5.0 * scale, py=gap_y * 0.5):
+                    rect = cand
+                    self._smooth_tag_pos[p_id] = (rect.left(), rect.top())
+                elif not _collides_list(t_rect, final_placed, px=5.0 * scale, py=gap_y * 0.5):
+                    rect = QRectF(t_rect)
+                    self._smooth_tag_pos[p_id] = (rect.left(), rect.top())
+                else:
+                    rect = self._find_clear_slot(rect, final_placed, tier_step, min_x, max_x_bound, min_y, max_y_bound, scale)
+            final_placed.append(rect)
+            tag_rects[p_id] = rect
+
         return tag_rects
 
+    @staticmethod
+    def _find_clear_slot(
+        rect: QRectF,
+        placed: list,
+        tier_step: float,
+        min_x: float,
+        max_x_bound: float,
+        min_y: float,
+        max_y_bound: float,
+        scale: float,
+    ) -> QRectF:
+        """Search non-overlapping vertical & horizontal slots closest to rect without oscillating."""
+        pad = 6.0 * scale
+        w, h = rect.width(), rect.height()
+        ox, oy = rect.left(), rect.top()
+
+        def _is_clear(cand: QRectF) -> bool:
+            for other in placed:
+                if cand.intersects(other.adjusted(-pad, -pad, pad, pad)):
+                    return False
+            return True
+
+        # 1. Try vertical tiers (preferring upward, then downward) at current X
+        for k in (-1, -2, 1, -3, 2, -4, 3, -5):
+            ny = oy + k * tier_step
+            if min_y <= ny <= max_y_bound - h:
+                cand = QRectF(ox, ny, w, h)
+                if _is_clear(cand):
+                    return cand
+
+        # 2. Try horizontal shifts next to blocking rects at current Y or ±1 tier
+        for dy in (0.0, -tier_step, tier_step):
+            ny = max(min_y, min(max_y_bound - h, oy + dy))
+            for other in placed:
+                for nx in (other.right() + pad + 2.0 * scale, other.left() - w - pad - 2.0 * scale):
+                    if min_x <= nx <= max_x_bound - w:
+                        cand = QRectF(nx, ny, w, h)
+                        if _is_clear(cand):
+                            return cand
+
+        # 3. Last-resort clamped nudge
+        return QRectF(max(min_x, min(max_x_bound - w, ox)), max(min_y, min(max_y_bound - h, oy)), w, h)
+
     # ------------------------------------------------------------------
-    # Team / Training-Ground Alliance Connectors
+    # Team / Training-Ground Broadcast Alliance Ribbon Arcs
     # ------------------------------------------------------------------
-    def _draw_team_energy_lines(self, painter, transformed, opacities, focused_num, scale: float):
+    def _alliance_color_map(self) -> dict:
+        """Deterministically map each shared training ground to an Al Jazeera alliance color."""
         team_data = self.config.get("player_team_data", {})
+        color_map = {}
+        for p_id in sorted(team_data.keys()):
+            t_info = team_data.get(p_id, {})
+            if not t_info.get("is_shared", False):
+                continue
+            tg_key = t_info.get("team_name") or t_info.get("team_abbr")
+            if tg_key and tg_key not in color_map:
+                color_map[tg_key] = AJ_ALLIANCE_PALETTE[len(color_map) % len(AJ_ALLIANCE_PALETTE)]
+        return color_map
+
+    def _draw_team_energy_lines(self, painter, transformed, opacities, focused_num, scale: float):
+        """
+        Draw thick, high-contrast broadcast alliance ribbon arcs between riders
+        sharing the same non-solo training ground (2+ riders):
+        - Thick black outer casing (14.5px @ 1080p) for sunlit track legibility
+        - Vivid Al Jazeera token solid core band (9.0px @ 1080p), color-matched to tag chips
+        - Crisp white dashed inner centerline + endpoint uniform nodes
+        """
+        team_data = self.config.get("player_team_data", {})
+        color_map = self._alliance_color_map()
         groups = {}
+        group_order = []
 
         for p_id, bbox in transformed.items():
             t_info = team_data.get(p_id, {})
@@ -652,95 +725,83 @@ class Renderer:
                 continue
             tg_key = t_info.get("team_name") or t_info.get("team_abbr")
             if tg_key:
+                if tg_key not in groups:
+                    groups[tg_key] = []
+                    group_order.append(tg_key)
                 cx = (bbox[0] + bbox[2]) * 0.5
-                cy = bbox[1] + (bbox[3] - bbox[1]) * 0.22
-                groups.setdefault(tg_key, []).append((p_id, QPointF(cx, cy), t_info))
+                cy = bbox[1] + (bbox[3] - bbox[1]) * 0.30
+                groups[tg_key].append((p_id, QPointF(cx, cy), t_info))
 
-        for tg_name, members in groups.items():
+        for g_idx, tg_name in enumerate(group_order):
+            members = groups[tg_name]
             if len(members) < 2:
                 continue
-            lead_num = str(min(int(m[0].split("_")[0]) for m in members))
-            lead_rgb = KEIRIN_COLORS.get(lead_num, (250, 144, 0))
-            is_black_lead = (lead_num == "2")
 
+            accent = color_map.get(tg_name, AJ_ALLIANCE_PALETTE[g_idx % len(AJ_ALLIANCE_PALETTE)])
             members.sort(key=lambda m: m[1].x())
+
             for i in range(len(members) - 1):
                 id1, p1, _ = members[i]
                 id2, p2, _ = members[i + 1]
                 dist = math.hypot(p2.x() - p1.x(), p2.y() - p1.y())
 
-                dist_factor = max(0.80, min(1.0, 1.0 - max(0.0, dist - 400.0 * scale) / (2200.0 * scale)))
+                dist_factor = max(0.84, min(1.0, 1.0 - max(0.0, dist - 450.0 * scale) / (2400.0 * scale)))
                 pair_alpha = min(opacities.get(id1, 1.0), opacities.get(id2, 1.0)) * dist_factor
                 if focused_num and (id1.split("_")[0] != focused_num and id2.split("_")[0] != focused_num):
-                    pair_alpha *= 0.22
+                    pair_alpha *= 0.25
                 if pair_alpha <= 0.03:
                     continue
 
-                mid_x = (p1.x() + p2.x()) * 0.5
-                mid_y = min(p1.y(), p2.y()) - min(62.0 * scale, dist * 0.11)
+                painter.save()
+                painter.setOpacity(max(0.0, min(1.0, pair_alpha)))
+
+                # Smooth elevated quadratic Bezier arch between allied riders
+                ctrl_x = (p1.x() + p2.x()) * 0.5
+                arc_lift = min(76.0 * scale, max(24.0 * scale, dist * 0.14))
+                ctrl_y = min(p1.y(), p2.y()) - arc_lift
+                ctrl_pt = QPointF(ctrl_x, ctrl_y)
+
                 path = QPainterPath(p1)
-                path.quadTo(QPointF(mid_x, mid_y), p2)
+                path.quadTo(ctrl_pt, p2)
 
                 painter.setBrush(Qt.BrushStyle.NoBrush)
 
-                # Thick high-contrast backing dashed stroke
-                outline_col = (
-                    QColor(255, 255, 255, int(230 * pair_alpha))
-                    if is_black_lead
-                    else QColor(0, 0, 0, int(230 * pair_alpha))
-                )
-                outline_pen = QPen(outline_col, max(4.0, 8.0 * scale), Qt.PenStyle.CustomDashLine, Qt.PenCapStyle.RoundCap)
-                outline_pen.setDashPattern([2.2, 1.8])
-                painter.setPen(outline_pen)
+                # 1. Thick solid black outer casing (14.5px @ 1080p)
+                casing_w = max(6.5, 14.5 * scale)
+                painter.setPen(QPen(AJ_INK, casing_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawPath(path)
 
-                # Core dashed stroke in lowest-bib rider color
-                core_color = QColor(lead_rgb[0], lead_rgb[1], lead_rgb[2], int(250 * pair_alpha))
-                core_pen = QPen(core_color, max(2.2, 4.2 * scale), Qt.PenStyle.CustomDashLine, Qt.PenCapStyle.RoundCap)
-                core_pen.setDashPattern([3.6, 2.8])
-                painter.setPen(core_pen)
+                # 2. Bold solid vivid broadcast ribbon core (9.0px @ 1080p)
+                core_w = max(4.0, 9.0 * scale)
+                painter.setPen(QPen(accent, core_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawPath(path)
 
-    # ------------------------------------------------------------------
-    # Ground Rings (Variant G — Dark-Backed for Bright Concrete Track)
-    # ------------------------------------------------------------------
-    def _draw_ground_rings(self, painter, transformed, opacities, focused_num, scale: float):
-        for p_id, (x1, y1, x2, y2) in transformed.items():
-            alpha = float(opacities.get(p_id, 1.0))
-            bib_num = p_id.split("_")[0]
-            if focused_num and focused_num != bib_num:
-                alpha *= 0.3
-            if alpha <= 0.03:
-                continue
+                # 3. Crisp white directional dashed centerline (2.6px @ 1080p)
+                dash_w = max(1.3, 2.6 * scale)
+                dash_pen = QPen(AJ_CANVAS, dash_w, Qt.PenStyle.CustomDashLine, Qt.PenCapStyle.RoundCap)
+                dash_pen.setDashPattern([4.5, 4.2])
+                painter.setPen(dash_pen)
+                painter.drawPath(path)
 
-            rgb = KEIRIN_COLORS.get(bib_num, (250, 144, 0))
-            cx = (x1 + x2) * 0.5
-            cy = y2 - 2.0 * scale
-            rx = max(24.0 * scale, (x2 - x1) * 0.54)
-            ry = max(8.0 * scale, rx * 0.28)
+                # 4. High-contrast endpoint anchor nodes on both allied riders
+                for rid, pt in ((id1, p1), (id2, p2)):
+                    b_num = rid.split("_")[0]
+                    r_rgb = KEIRIN_COLORS.get(b_num, (250, 144, 0))
+                    node_r = max(4.5, 8.2 * scale)
+                    painter.setPen(QPen(AJ_INK, max(2.0, 3.0 * scale)))
+                    painter.setBrush(QColor(*r_rgb))
+                    painter.drawEllipse(pt, node_r, node_r)
+                    if b_num == "2":
+                        painter.setPen(QPen(AJ_CANVAS, max(1.0, 1.5 * scale)))
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.drawEllipse(pt, node_r - 2.0 * scale, node_r - 2.0 * scale)
 
-            grad = QRadialGradient(QPointF(cx, cy), rx)
-            grad.setColorAt(0.0, QColor(rgb[0], rgb[1], rgb[2], int(85 * alpha)))
-            grad.setColorAt(1.0, QColor(rgb[0], rgb[1], rgb[2], 0))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
-            painter.drawEllipse(QPointF(cx, cy), rx * 1.15, ry * 1.35)
-
-            # Dark backing stroke protects #1 White & #5 Yellow on sunlit concrete
-            back_w = max(3.5, (6.4 if focused_num == bib_num else 5.2) * scale)
-            painter.setPen(QPen(QColor(0, 0, 0, int(215 * alpha)), back_w))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QPointF(cx, cy), rx, ry)
-
-            # High-contrast uniform color ring
-            ring_w = max(2.0, (3.4 if focused_num == bib_num else 2.6) * scale)
-            painter.setPen(QPen(QColor(rgb[0], rgb[1], rgb[2], int(245 * alpha)), ring_w))
-            painter.drawEllipse(QPointF(cx, cy), rx, ry)
+                painter.restore()
 
     # ------------------------------------------------------------------
-    # PASS 1: High-Contrast Backed Leader Line & Helmet Anchor
+    # PASS 1: High-Contrast White/Black Leader Line & Helmet Anchor
     # ------------------------------------------------------------------
-    def _draw_leader_line(self, painter, p_id, bbox, tag_rect: QRectF, alpha: float, scale: float, t_info=None):
+    def _draw_leader_line(self, painter, p_id, bbox, tag_rect: QRectF, alpha: float, scale: float):
         painter.save()
         painter.setOpacity(max(0.0, min(1.0, alpha)))
 
@@ -749,22 +810,18 @@ class Renderer:
         anchor_y = y1 + 4.0 * scale
         bib_num = p_id.split("_")[0]
         rgb = KEIRIN_COLORS.get(bib_num, (250, 144, 0))
-        is_spurt = bool(t_info and t_info.get("spurt"))
 
         tag_bottom_center = QPointF(tag_rect.center().x(), tag_rect.bottom())
         anchor_pt = QPointF(anchor_x, anchor_y)
 
         if anchor_y > tag_rect.bottom() + 4.0 * scale:
-            # Thick black backing stroke
+            # Always clean black-backed pure white leader line
             painter.setPen(QPen(AJ_INK, max(3.2, 5.2 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawLine(tag_bottom_center, anchor_pt)
-            # Crisp inner core stroke (Live-Red when spurting, pure white otherwise)
-            core_col = AJ_LIVE_RED if is_spurt else AJ_CANVAS
-            painter.setPen(QPen(core_col, max(1.6, 2.4 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(AJ_CANVAS, max(1.6, 2.4 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawLine(tag_bottom_center, anchor_pt)
 
-        # Anchor dot with solid black outline
-        dot_r = max(3.5, (6.0 if is_spurt else 4.8) * scale)
+        dot_r = max(3.5, 4.8 * scale)
         painter.setPen(QPen(AJ_INK, max(1.5, 2.2 * scale)))
         painter.setBrush(QColor(*rgb))
         painter.drawEllipse(anchor_pt, dot_r, dot_r)
@@ -772,7 +829,7 @@ class Renderer:
         painter.restore()
 
     # ------------------------------------------------------------------
-    # PASS 2: Senior-Friendly Opaque Al Jazeera Broadcast Tag
+    # PASS 2: Senior-Friendly Flat Al Jazeera Broadcast Tag (No Shadow)
     # ------------------------------------------------------------------
     def _draw_player_tag(
         self,
@@ -784,7 +841,6 @@ class Renderer:
         is_focused: bool,
         fonts: dict,
         scale: float,
-        t_info=None,
     ):
         painter.save()
         painter.setOpacity(max(0.0, min(1.0, alpha)))
@@ -792,17 +848,18 @@ class Renderer:
         bib_num = p_id.split("_")[0]
         rgb = KEIRIN_COLORS.get(bib_num, (250, 144, 0))
         rider_color = QColor(*rgb)
-        is_spurt = bool(t_info and t_info.get("spurt"))
 
-        # Al Jazeera flat opaque white card with thick black border (radius 4px)
         radius = max(3.0, 4.0 * scale)
         border_w = max(2.0, (3.5 if is_focused else 2.5) * scale)
         border_col = AJ_PRIMARY if is_focused else AJ_INK
-        self._draw_broadcast_card(painter, tag_rect, radius, border_col, border_w, scale)
+        self._draw_broadcast_card(painter, tag_rect, radius, border_col, border_w)
 
-        # Clip interior so square left color block fits cleanly inside rounded corners
         clip_path = QPainterPath()
-        clip_path.addRoundedRect(tag_rect.adjusted(border_w * 0.4, border_w * 0.4, -border_w * 0.4, -border_w * 0.4), max(1.0, radius - 1.0), max(1.0, radius - 1.0))
+        clip_path.addRoundedRect(
+            tag_rect.adjusted(border_w * 0.4, border_w * 0.4, -border_w * 0.4, -border_w * 0.4),
+            max(1.0, radius - 1.0),
+            max(1.0, radius - 1.0),
+        )
 
         p_info = self.config.get("players", {}).get(p_id, {})
         name = (p_info.get("text1") or "").strip()
@@ -811,29 +868,20 @@ class Renderer:
         painter.setClipPath(clip_path)
 
         if variant == "B":
-            self._draw_tag_content_b(painter, p_id, bib_num, rgb, rider_color, name, tag_rect, fonts, scale, is_spurt)
+            self._draw_tag_content_b(painter, p_id, bib_num, rgb, rider_color, name, tag_rect, fonts, scale)
         else:
-            self._draw_tag_content_broadcast(painter, p_id, bib_num, rgb, rider_color, name, tag_rect, fonts, scale, is_spurt)
-
-        # Bottom Al Jazeera Live-Red spurt bar (4.5px at 1080p)
-        if is_spurt:
-            bar_h = max(3.0, 4.5 * scale)
-            bar_x = tag_rect.left() + (44.0 * scale if variant != "B" else 0.0)
-            bar_rect = QRectF(bar_x, tag_rect.bottom() - bar_h, max(10.0, tag_rect.right() - bar_x), bar_h)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(AJ_LIVE_RED)
-            painter.drawRect(bar_rect)
+            self._draw_tag_content_broadcast(painter, p_id, bib_num, rgb, rider_color, name, tag_rect, fonts, scale)
 
         painter.restore()
 
-        # Redraw crisp outer border on top of clipped interior
+        # Crisp flat outer border on top
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_col, border_w))
         painter.drawRoundedRect(tag_rect, radius, radius)
 
         painter.restore()
 
-    def _draw_tag_content_broadcast(self, painter, p_id, bib_num, rgb, rider_color, name, rect: QRectF, fonts, scale: float, is_spurt: bool):
+    def _draw_tag_content_broadcast(self, painter, p_id, bib_num, rgb, rider_color, name, rect: QRectF, fonts, scale: float):
         # Left solid full-height Keirin color bib block
         bib_w = 44.0 * scale
         bib_rect = QRectF(rect.left(), rect.top(), bib_w, rect.height())
@@ -841,62 +889,55 @@ class Renderer:
         painter.setBrush(rider_color)
         painter.drawRect(bib_rect)
 
-        # Inner white rim for #2 Black so it never blends with the black outer border
         if bib_num == "2":
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(AJ_CANVAS, max(1.2, 1.8 * scale)))
             painter.drawRect(bib_rect.adjusted(2.5 * scale, 2.5 * scale, -2.5 * scale, -2.5 * scale))
 
-        # Crisp black vertical separator between bib block and white name area
         painter.setPen(QPen(AJ_INK, max(1.5, 2.2 * scale)))
         painter.drawLine(QPointF(bib_rect.right(), rect.top()), QPointF(bib_rect.right(), rect.bottom()))
 
-        # Giant WCAG AAA bib numeral
         painter.setFont(fonts["bib"])
         painter.setPen(_bib_text_color(bib_num, rgb))
         painter.drawText(bib_rect, Qt.AlignmentFlag.AlignCenter, bib_num)
 
-        # Right-side optional spurt arrow + shared training-ground chip
-        right_cursor = rect.right() - 10.0 * scale
-
-        if is_spurt:
-            fm_sp = QFontMetrics(fonts["spurt"])
-            sp_w = fm_sp.horizontalAdvance("▲") + 4.0 * scale
-            sp_rect = QRectF(right_cursor - sp_w, rect.top(), sp_w, rect.height())
-            painter.setFont(fonts["spurt"])
-            painter.setPen(AJ_LIVE_RED)
-            painter.drawText(sp_rect, Qt.AlignmentFlag.AlignCenter, "▲")
-            right_cursor = sp_rect.left() - 6.0 * scale
-
+        # Optional shared training-ground chip neatly aligned on right
+        right_cursor = rect.right() - 8.0 * scale
         t_info = self.config.get("player_team_data", {}).get(p_id, {})
         is_shared = bool(t_info.get("is_shared", False))
         abbr = (t_info.get("team_abbr") or "").strip()[:3]
 
         if is_shared and abbr:
+            tg_key = t_info.get("team_name") or t_info.get("team_abbr")
+            chip_accent = self._alliance_color_map().get(tg_key, AJ_PRIMARY)
             fm_chip = QFontMetrics(fonts["chip"])
-            chip_w = fm_chip.horizontalAdvance(abbr) + 14.0 * scale
+            chip_w = fm_chip.horizontalAdvance(abbr) * 1.06 + 14.0 * scale
             chip_h = 28.0 * scale
             chip_rect = QRectF(right_cursor - chip_w, rect.center().y() - chip_h * 0.5, chip_w, chip_h)
             painter.setBrush(AJ_SOFT)
-            painter.setPen(QPen(AJ_PRIMARY, max(1.5, 2.0 * scale)))
+            painter.setPen(QPen(chip_accent, max(1.6, 2.2 * scale)))
             painter.drawRoundedRect(chip_rect, max(2.0, 3.0 * scale), max(2.0, 3.0 * scale))
             painter.setFont(fonts["chip"])
             painter.setPen(AJ_INK)
             painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, abbr)
-            right_cursor = chip_rect.left() - 8.0 * scale
+            right_cursor = chip_rect.left() - 7.0 * scale
+        else:
+            right_cursor = rect.right() - 10.0 * scale
 
-        # Giant pure-black Korean name on 100% opaque white background
         label = name if name else f"{bib_num}번"
         name_x = bib_rect.right() + 10.0 * scale
         name_w = max(20.0 * scale, right_cursor - name_x)
         name_rect = QRectF(name_x, rect.top(), name_w, rect.height())
         fm_name = QFontMetrics(fonts["name"])
-        elided = fm_name.elidedText(label, Qt.TextElideMode.ElideRight, int(name_w))
+        if fm_name.horizontalAdvance(label) > name_w:
+            draw_label = fm_name.elidedText(label, Qt.TextElideMode.ElideRight, int(name_w))
+        else:
+            draw_label = label
         painter.setFont(fonts["name"])
         painter.setPen(AJ_INK)
-        painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, draw_label)
 
-    def _draw_tag_content_b(self, painter, p_id, bib_num, rgb, rider_color, name, rect: QRectF, fonts, scale: float, is_spurt: bool):
+    def _draw_tag_content_b(self, painter, p_id, bib_num, rgb, rider_color, name, rect: QRectF, fonts, scale: float):
         team_info = self.config.get("player_team_data", {}).get(
             p_id, {"team_shape": "circle", "team_abbr": "개인", "is_shared": False}
         )
@@ -904,15 +945,16 @@ class Renderer:
         shape = team_info.get("team_shape", "circle")
         abbr = (team_info.get("team_abbr") or "개인").strip()[:3]
 
-        # Left training-ground shape block
         s = 38.0 * scale
         bx = rect.left() + 8.0 * scale
         by = rect.top() + (rect.height() - s) * 0.5
         cx, cy = bx + s * 0.5, by + s * 0.5
 
         if is_shared:
+            tg_key = team_info.get("team_name") or team_info.get("team_abbr")
+            chip_accent = self._alliance_color_map().get(tg_key, AJ_PRIMARY)
             painter.setBrush(AJ_SOFT)
-            painter.setPen(QPen(AJ_PRIMARY, max(1.8, 2.4 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setPen(QPen(chip_accent, max(1.8, 2.4 * scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             if shape == "square":
                 painter.drawRoundedRect(QRectF(bx, by, s, s), 4.0 * scale, 4.0 * scale)
             elif shape == "triangle":
@@ -931,7 +973,6 @@ class Renderer:
             painter.setPen(AJ_SLATE)
             painter.drawText(QRectF(bx, by, s, s), Qt.AlignmentFlag.AlignCenter, abbr)
 
-        # Unified high-contrast circular bib badge for ALL 1..7 numbers
         bib_d = 36.0 * scale
         bib_rect = QRectF(bx + s + 8.0 * scale, rect.center().y() - bib_d * 0.5, bib_d, bib_d)
         painter.setBrush(rider_color)
@@ -946,30 +987,23 @@ class Renderer:
         painter.setPen(_bib_text_color(bib_num, rgb))
         painter.drawText(bib_rect, Qt.AlignmentFlag.AlignCenter, bib_num)
 
-        right_cursor = rect.right() - 10.0 * scale
-        if is_spurt:
-            fm_sp = QFontMetrics(fonts["spurt"])
-            sp_w = fm_sp.horizontalAdvance("▲") + 4.0 * scale
-            sp_rect = QRectF(right_cursor - sp_w, rect.top(), sp_w, rect.height())
-            painter.setFont(fonts["spurt"])
-            painter.setPen(AJ_LIVE_RED)
-            painter.drawText(sp_rect, Qt.AlignmentFlag.AlignCenter, "▲")
-            right_cursor = sp_rect.left() - 6.0 * scale
-
         label = name if name else f"{bib_num}번"
         name_x = bib_rect.right() + 10.0 * scale
-        name_w = max(20.0 * scale, right_cursor - name_x)
+        name_w = max(20.0 * scale, rect.right() - 10.0 * scale - name_x)
         name_rect = QRectF(name_x, rect.top(), name_w, rect.height())
         fm_name = QFontMetrics(fonts["name"])
-        elided = fm_name.elidedText(label, Qt.TextElideMode.ElideRight, int(name_w))
+        if fm_name.horizontalAdvance(label) > name_w:
+            draw_label = fm_name.elidedText(label, Qt.TextElideMode.ElideRight, int(name_w))
+        else:
+            draw_label = label
         painter.setFont(fonts["name"])
         painter.setPen(AJ_INK)
-        painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, draw_label)
 
     # ------------------------------------------------------------------
-    # Off-Track HUD: Al Jazeera TV Lower-Third Focus Card (Title Safe 5%)
+    # Off-Track HUD: Flat Al Jazeera TV Lower-Third Focus Card (Title Safe 5%)
     # ------------------------------------------------------------------
-    def _draw_focus_card(self, painter, video_rect: QRectF, focused_num: str, fonts: dict, scale: float, telemetry=None):
+    def _draw_focus_card(self, painter, video_rect: QRectF, focused_num: str, fonts: dict, scale: float):
         players_cfg = self.config.get("players", {})
         target_id = None
         for p_id in players_cfg.keys():
@@ -983,13 +1017,11 @@ class Renderer:
         name = (p_info.get("text1") or f"{focused_num}번 선수").strip()
         sub_info = (p_info.get("text2") or "").strip()
         team_name = (p_info.get("team_name") or "개인").strip()
-        t_tel = telemetry.get(target_id) if telemetry else None
-        is_spurt = bool(t_tel and t_tel.get("spurt"))
 
         rgb = KEIRIN_COLORS.get(focused_num, (250, 144, 0))
-        card_w = min(video_rect.width() * 0.90, 480.0 * scale)
+        card_w = min(video_rect.width() * 0.90, 440.0 * scale)
         card_h = 104.0 * scale
-        bottom_margin = max(20.0, video_rect.height() * 0.05)  # Title Safe 90%
+        bottom_margin = max(20.0, video_rect.height() * 0.05)
 
         rect = QRectF(
             video_rect.left() + (video_rect.width() - card_w) * 0.5,
@@ -1000,15 +1032,13 @@ class Renderer:
 
         radius = max(3.0, 5.0 * scale)
         border_w = max(2.2, 3.0 * scale)
-        self._draw_broadcast_card(painter, rect, radius, AJ_INK, border_w, scale)
+        self._draw_broadcast_card(painter, rect, radius, AJ_INK, border_w)
 
-        # Left Al Jazeera signature orange vertical stripe
         stripe_w = max(5.0, 8.0 * scale)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(AJ_PRIMARY)
         painter.drawRect(QRectF(rect.left() + border_w * 0.5, rect.top() + border_w * 0.5, stripe_w, rect.height() - border_w))
 
-        # Large high-contrast Keirin uniform number block
         badge_s = 64.0 * scale
         badge_rect = QRectF(rect.left() + stripe_w + 16.0 * scale, rect.center().y() - badge_s * 0.5, badge_s, badge_s)
         painter.setBrush(QColor(*rgb))
@@ -1023,23 +1053,8 @@ class Renderer:
         painter.setPen(_bib_text_color(focused_num, rgb))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, focused_num)
 
-        # Right Spurt Badge (if active)
-        right_limit = rect.right() - 16.0 * scale
-        if is_spurt:
-            sp_w = 96.0 * scale
-            sp_h = 36.0 * scale
-            sp_rect = QRectF(right_limit - sp_w, rect.center().y() - sp_h * 0.5, sp_w, sp_h)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(AJ_LIVE_RED)
-            painter.drawRoundedRect(sp_rect, max(2.0, 4.0 * scale), max(2.0, 4.0 * scale))
-            painter.setFont(fonts["chip"])
-            painter.setPen(AJ_ON_PRIMARY)
-            painter.drawText(sp_rect, Qt.AlignmentFlag.AlignCenter, "▲ 스퍼트")
-            right_limit = sp_rect.left() - 12.0 * scale
-
-        # Center Name + Meta (pure black / charcoal on white)
         info_x = badge_rect.right() + 16.0 * scale
-        info_w = max(40.0 * scale, right_limit - info_x)
+        info_w = max(40.0 * scale, rect.right() - 16.0 * scale - info_x)
 
         name_rect = QRectF(info_x, rect.top() + 14.0 * scale, info_w, 42.0 * scale)
         fm_fn = QFontMetrics(fonts["focus_name"])
@@ -1059,23 +1074,14 @@ class Renderer:
         painter.setPen(AJ_CHARCOAL)
         painter.drawText(meta_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_meta)
 
-        # Crisp outer border over stripe
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(AJ_INK, border_w))
         painter.drawRoundedRect(rect, radius, radius)
 
     # ------------------------------------------------------------------
-    # Shared Opaque Broadcast Card Primitive (Al Jazeera DESIGN.md)
+    # Shared Flat Opaque Broadcast Card Primitive (Zero Drop Shadow)
     # ------------------------------------------------------------------
-    def _draw_broadcast_card(self, painter, rect: QRectF, radius: float, border_color: QColor, border_w: float, scale: float):
-        # Grounded hard drop shadow for clear figure-ground separation over bright video
-        shadow_offset = max(2.5, 4.5 * scale)
-        shadow_rect = rect.translated(0, shadow_offset)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 140))
-        painter.drawRoundedRect(shadow_rect, radius, radius)
-
-        # 100% opaque white broadcast paper fill
+    def _draw_broadcast_card(self, painter, rect: QRectF, radius: float, border_color: QColor, border_w: float):
         painter.setBrush(AJ_CANVAS)
         painter.setPen(QPen(border_color, border_w))
         painter.drawRoundedRect(rect, radius, radius)
@@ -1083,25 +1089,6 @@ class Renderer:
     # ------------------------------------------------------------------
     # Preview-ONLY Operator Diagnostic Overlays (NEVER exposed on-air)
     # ------------------------------------------------------------------
-    def _draw_preview_confusion_ring(self, painter, tag_rect: QRectF, text: str, font: QFont, scale: float):
-        painter.save()
-        ring_pen = QPen(AJ_PRIMARY, max(2.0, 2.8 * scale), Qt.PenStyle.DashLine)
-        painter.setPen(ring_pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(tag_rect.adjusted(-4.0 * scale, -4.0 * scale, 4.0 * scale, 4.0 * scale), 6.0 * scale, 6.0 * scale)
-
-        fm = QFontMetrics(font)
-        bw = fm.horizontalAdvance(text) + 12.0 * scale
-        bh = max(18.0, 22.0 * scale)
-        badge_rect = QRectF(tag_rect.center().x() - bw * 0.5, tag_rect.top() - bh - 5.0 * scale, bw, bh)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(AJ_PRIMARY)
-        painter.drawRoundedRect(badge_rect, 4.0 * scale, 4.0 * scale)
-        painter.setFont(font)
-        painter.setPen(AJ_INK)
-        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, text)
-        painter.restore()
-
     def _draw_preview_debug_boxes(self, painter, debug_boxes: list, sx: float, sy: float, ox: int, oy: int, font: QFont, scale: float):
         painter.save()
         box_pen = QPen(QColor(34, 211, 238, 220), max(1.2, 1.8 * scale), Qt.PenStyle.DashLine)
@@ -1130,7 +1117,6 @@ class Renderer:
 
     def _draw_preview_safe_guides(self, painter, video_rect: QRectF, font: QFont, scale: float):
         painter.save()
-        # Action Safe (93% -> 3.5% margin)
         ax = video_rect.width() * 0.035
         ay = video_rect.height() * 0.035
         action_rect = video_rect.adjusted(ax, ay, -ax, -ay)
@@ -1140,7 +1126,6 @@ class Renderer:
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(action_rect)
 
-        # Title Safe (90% -> 5% margin)
         tx = video_rect.width() * 0.05
         ty = video_rect.height() * 0.05
         title_rect = video_rect.adjusted(tx, ty, -tx, -ty)

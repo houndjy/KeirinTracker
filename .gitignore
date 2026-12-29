@@ -19,9 +19,16 @@ settings.json
 *.mkv
 *.avi
 
-# Training runs & batch manifests
+# Training runs, datasets & batch manifests
 runs/
+datasets/
+Keirin-Tracking-*/
 *.jsonl
+*.pt.bak
+yolo11m.pt
+
+# Local sample/reference screenshots
+견본.png
 
 # OS metadata
 .DS_Store
