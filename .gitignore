@@ -1,0 +1,29 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local runtime settings & API secrets
+settings.json
+.env
+.env.*
+
+# Video inputs / rendered broadcast recordings (too large for Git)
+*.mp4
+*.mxf
+*.MXF
+*.mov
+*.mkv
+*.avi
+
+# Training runs & batch manifests
+runs/
+*.jsonl
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db

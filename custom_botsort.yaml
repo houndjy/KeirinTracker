@@ -1,0 +1,21 @@
+# custom_botsort.yaml (Complete version)
+
+# Tracker Type
+tracker_type: botsort
+
+# Standard Tracking Thresholds (Balanced midpoint between strict & relaxed)
+track_high_thresh: 0.40
+track_low_thresh: 0.09
+new_track_thresh: 0.52
+track_buffer: 75
+match_thresh: 0.82
+fuse_score: True
+
+# BoTSORT Specifics (User-tuned)
+gmc_method: none
+
+# Re-ID Related Parameters (Added for compatibility, but Re-ID is disabled)
+proximity_thresh: 0.5
+appearance_thresh: 0.25
+with_reid: False  # Explicitly set to False to ensure stability and prevent model loading errors
+model: auto       # Parameter must exist, even if disabled

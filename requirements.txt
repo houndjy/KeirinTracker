@@ -1,0 +1,9 @@
+# Core runtime dependencies for KeirinTracker
+# Note (Windows NVIDIA GPU): Install CUDA PyTorch wheel first before running pip install -r requirements.txt:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+ultralytics>=8.3.0,<9.0.0
+opencv-python>=4.9.0,<6.0.0
+numpy>=1.26.0,<3.0.0
+PyQt6>=6.6.0,<7.0.0
+# Optional broadcast NDI output:
+# ndi-python
