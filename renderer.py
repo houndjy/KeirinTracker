@@ -449,16 +449,17 @@ class Renderer:
         drop_clear_x = 32.0 * scale
         pad_x_tier = 10.0 * scale
 
-        anchor_dead_y = (22.0 if stabilize_strong else 10.0) * scale
-        anchor_alpha_y = 0.04 if stabilize_strong else 0.10
-        rail_dead_y = (26.0 if stabilize_strong else 12.0) * scale
-        rail_alpha_y = 0.035 if stabilize_strong else 0.07
-        dead_x = (4.5 if stabilize_strong else 2.5) * scale
-        alpha_x = 0.18 if stabilize_strong else 0.26
-        dead_y = (18.0 if stabilize_strong else 9.0) * scale
-        alpha_y = 0.05 if stabilize_strong else 0.10
+        # Continuous soft-knee smoothing (ZERO hard deadzone freeze -> full video FPS silky motion!)
+        # X axis: bbox is already OneEuro-filtered, so follow responsively every single frame
+        x_alpha_min = 0.30 if stabilize_strong else 0.48
+        x_alpha_max = 0.68 if stabilize_strong else 0.85
+        x_knee_px = 14.0 * scale
+        # Y axis: strongly calm against helmet bobbing via quadratic soft-knee, never stair-stepping
+        y_knee_px = (28.0 if stabilize_strong else 14.0) * scale
+        y_alpha_min = 0.015 if stabilize_strong else 0.04
+        y_alpha_max = 0.095 if stabilize_strong else 0.16
         # Crisp vertical tier glide (finishes in ~6 frames without lingering halfway)
-        tier_alpha_y = 0.28 if stabilize_strong else 0.36
+        tier_alpha_y = 0.26 if stabilize_strong else 0.36
 
         # Use a unified horizontal rail baseline whenever riders are roughly on one horizontal band
         # (standard side-panning broadcast view) or skyline_rail is toggled on.
@@ -472,8 +473,11 @@ class Renderer:
             raw_rail_y = max(min_y + tier_step, min(max_y_bound - tag_h, peloton_top - tag_h - 32.0 * scale))
             if self._smooth_rail_y is None or abs(raw_rail_y - self._smooth_rail_y) > 260.0 * scale:
                 self._smooth_rail_y = raw_rail_y
-            elif advance_time and abs(raw_rail_y - self._smooth_rail_y) >= rail_dead_y:
-                self._smooth_rail_y += (raw_rail_y - self._smooth_rail_y) * rail_alpha_y
+            elif advance_time:
+                rdy = raw_rail_y - self._smooth_rail_y
+                r_ratio = min(1.0, abs(rdy) / y_knee_px)
+                r_alpha = y_alpha_min + (y_alpha_max - y_alpha_min) * (r_ratio * r_ratio)
+                self._smooth_rail_y += rdy * r_alpha
             rail_base_y = self._smooth_rail_y
         else:
             self._smooth_rail_y = None
@@ -511,8 +515,11 @@ class Renderer:
             raw_base_y = max(min_y, min(max_y_bound - tag_h, y1 - tag_h - 26.0 * scale))
             if p_id not in self._smooth_anchor_y or abs(raw_base_y - self._smooth_anchor_y[p_id]) > 240.0 * scale:
                 self._smooth_anchor_y[p_id] = raw_base_y
-            elif advance_time and abs(raw_base_y - self._smooth_anchor_y[p_id]) >= anchor_dead_y:
-                self._smooth_anchor_y[p_id] += (raw_base_y - self._smooth_anchor_y[p_id]) * anchor_alpha_y
+            elif advance_time:
+                ady = raw_base_y - self._smooth_anchor_y[p_id]
+                a_ratio = min(1.0, abs(ady) / y_knee_px)
+                a_alpha = y_alpha_min + (y_alpha_max - y_alpha_min) * (a_ratio * a_ratio)
+                self._smooth_anchor_y[p_id] += ady * a_alpha
 
             base_y = rail_base_y if rail_base_y is not None else self._smooth_anchor_y[p_id]
             geom[p_id] = (tx, tag_w, base_y)
@@ -618,11 +625,16 @@ class Renderer:
                     if math.hypot(dx, dy) > snap_dist:
                         sx, sy = tx, ty
                     else:
-                        sx = px if abs(dx) < dead_x else (px + dx * alpha_x)
-                        if p_id in tier_changed_ids or abs(dy) >= tag_h * 0.35:
+                        # Continuous velocity-adaptive X tracking: never freezes for a frame
+                        x_ratio = min(1.0, abs(dx) / x_knee_px)
+                        eff_ax = x_alpha_min + (x_alpha_max - x_alpha_min) * x_ratio
+                        sx = px + dx * eff_ax
+                        if p_id in tier_changed_ids or abs(dy) >= tag_h * 0.30:
                             sy = py + dy * tier_alpha_y
                         else:
-                            sy = py if abs(dy) < dead_y else (py + dy * alpha_y)
+                            y_ratio = min(1.0, abs(dy) / y_knee_px)
+                            eff_ay = y_alpha_min + (y_alpha_max - y_alpha_min) * (y_ratio * y_ratio)
+                            sy = py + dy * eff_ay
             self._smooth_tag_pos[p_id] = (sx, sy)
             tag_rects[p_id] = QRectF(sx, sy, target.width(), target.height())
 
